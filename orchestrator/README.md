@@ -1,0 +1,97 @@
+# Multi-Agent Orchestrator
+
+Zero-dependency Python orchestrator for **spec writing**, **coding**, and **review loops** across `claude`, `codex`, and `agy` (`antigravity`).
+
+## How it works
+
+1. **Author** (`--author`) runs the task (`spec` or `code`) in write mode using [turn.schema.json](turn.schema.json). If it sets `status: "needs_human"`, the orchestrator prints its questions/actions in your terminal and sends your reply back to the agent (`--resume`) until it finishes.
+2. **Optional verify gate** (`--verify`, code mode only) runs tests/lint first; failures go straight to the fixer without spending reviewer tokens.
+3. **Reviewer** (`--reviewer`) always runs in a **fresh, read-only session** with a shared JSON schema ([verdict.schema.json](verdict.schema.json)).
+4. **Fixer** (`--fixer`, defaults to `--author`) applies blocking fixes (resuming the author's session when using the same agent, and also able to ask you terminal questions if needed) and loops up to `--max-rounds` (default `3`).
+5. **Max-rounds & usage-limit handoffs**: if `--max-rounds` is exceeded, `--verify` fails on the final round, or any agent hits a usage/quota/rate limit, the orchestrator stops with short details and prints an exact `resume <ledger> ...` (or `review ...`) command to continue with a new round limit or another agent (`--author` / `--reviewer` / `--fixer`).
+6. Every step is persisted to `.orchestrator/runs/<timestamp>-<id>-<task>.json` in `--dir`.
+
+## Agent selection
+
+Pass `claude`, `codex`, `agy` (or alias `antigravity`) to any role, with optional `:model` suffix:
+
+- `claude`, `claude:opus`, `claude:sonnet`
+- `codex`, `codex:o3`
+- `agy`, `antigravity:gemini-4-neon`
+
+## Custom directories & project context
+
+Point the orchestrator at any project directory and explain what it is working on:
+
+- `--dir <path>` (alias `--cwd`): primary target directory.
+- `--add-dir <path>` (repeatable): expose additional directories (e.g., shared libs or sibling repos) to the agents.
+- `--project "<text>"`: inline explanation of the project, stack, and constraints (injected into author, reviewer, and fixer prompts).
+- `--project-file <path>`: load project explanation from a Markdown/text file (resolved relative to `--dir` first, then current directory).
+- **Auto-discovery**: if `<dir>/.orchestrator/project.md` exists and `--project-file` is not set, it is loaded automatically every run (and can still be supplemented with `--project`).
+
+## Usage
+
+```bash
+# Write a spec for a custom project directory with inline project context
+python3 orchestrator.py spec "Add OAuth PKCE login" \
+  --dir ../billing-api \
+  --project "FastAPI + Postgres billing service. Keep zero new dependencies." \
+  --out specs/oauth.md \
+  --author claude \
+  --reviewer agy
+
+# Implement across multiple directories using a project context file
+python3 orchestrator.py code \
+  --dir ../billing-api \
+  --add-dir ../shared-schemas \
+  --project-file ARCHITECTURE.md \
+  --spec specs/oauth.md \
+  --verify "pytest -q" \
+  --author codex \
+  --reviewer claude \
+  --max-rounds 3
+
+# Start a review/fix loop on an already-started session (skip author, send fixes back to that session)
+python3 orchestrator.py spec "Add OAuth PKCE login" \
+  --dir ../billing-api \
+  --out specs/oauth.md \
+  --session <claude-session-id> \
+  --author claude \
+  --reviewer codex
+
+# Same for code changes already committed in an existing session (pass --base to diff against)
+python3 orchestrator.py code "Implement OAuth PKCE login" \
+  --dir ../billing-api \
+  --session <codex-session-id> \
+  --base main \
+  --fixer codex \
+  --reviewer claude \
+  --verify "pytest -q"
+
+# One-shot read-only review of current git diff with Antigravity
+python3 orchestrator.py review --dir ../billing-api --reviewer agy
+
+# Preview exact CLI commands without calling any agent
+python3 orchestrator.py spec "Add retry backoff" \
+  --dir ../billing-api \
+  --project "Go HTTP worker" \
+  --out specs/retry.md \
+  --author agy --reviewer codex --dry-run
+```
+
+## Agent Skill
+
+An AI-agent skill for starting and managing this orchestrator lives at [../.agents/skills/orchestrator/SKILL.md](../.agents/skills/orchestrator/SKILL.md).
+
+To make it available globally across all projects (run from the repository root):
+
+```bash
+ln -s "$(pwd)/.agents/skills/orchestrator" ~/.agents/skills/orchestrator
+ln -s "$(pwd)/.agents/skills/orchestrator" ~/.gemini/config/skills/orchestrator
+```
+
+## Tests
+
+```bash
+python3 -m unittest discover -s . -v
+```

@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["done", "needs_human"],
+      "description": "Use 'needs_human' if blocked on a user decision, clarification, or manual action; otherwise 'done'."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Short 1-2 sentence summary of what was done or why human input is needed."
+    },
+    "questions": {
+      "type": "array",
+      "description": "Concrete questions or manual actions required from the user. Empty when status is 'done'.",
+      "items": { "type": "string" }
+    }
+  },
+  "required": ["status", "summary", "questions"]
+}
