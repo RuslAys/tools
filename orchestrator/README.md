@@ -7,17 +7,17 @@ Zero-dependency Python orchestrator for **spec writing**, **coding**, and **revi
 1. **Author** (`--author`) runs the task (`spec` or `code`) in write mode using [turn.schema.json](turn.schema.json). If it sets `status: "needs_human"`, the orchestrator prints its questions/actions in your terminal and sends your reply back to the agent (`--resume`) until it finishes.
 2. **Optional verify gate** (`--verify`, code mode only) runs tests/lint first; failures go straight to the fixer without spending reviewer tokens.
 3. **Reviewer** (`--reviewer`) always runs in a **fresh, read-only session** with a shared JSON schema ([verdict.schema.json](verdict.schema.json)).
-4. **Fixer** (`--fixer`, defaults to `--author`) applies blocking fixes (resuming the author's session when using the same agent, and also able to ask you terminal questions if needed) and loops up to `--max-rounds` (default `3`).
+4. **Fixer** (`--fixer`, defaults to `--author`) applies blocking fixes (resuming the author's session when using the same agent, and also able to ask you terminal questions if needed) and loops up to `--max-rounds` (default `6`).
 5. **Max-rounds & usage-limit handoffs**: if `--max-rounds` is exceeded, `--verify` fails on the final round, or any agent hits a usage/quota/rate limit, the orchestrator stops with short details and prints an exact `resume <ledger> ...` (or `review ...`) command to continue with a new round limit or another agent (`--author` / `--reviewer` / `--fixer`).
-6. Every step is persisted to `.orchestrator/runs/<timestamp>-<id>-<task>.json` in `--dir`.
+6. Every step is persisted to `.orchestrator/runs/<timestamp>-<id>-<task>.json` in `--dir` while running (and kept if stopped so `resume` works); once a run is approved, the new ledger and any local checkpoint passed directly to `resume` are removed, and `.orchestrator/runs/` is deleted when empty.
 
 ## Agent selection
 
-Pass `claude`, `codex`, `agy` (or alias `antigravity`) to any role, with optional `:model` suffix:
+Pass `claude`, `codex`, `agy` (or alias `antigravity`) to any role, with optional `:model` suffix and optional `--author-effort` / `--reviewer-effort` / `--fixer-effort` flags:
 
-- `claude`, `claude:opus`, `claude:sonnet`
-- `codex`, `codex:o3`
-- `agy`, `antigravity:gemini-4-neon`
+- `claude`, `claude:opus`, `claude:sonnet` (with `--author-effort high`)
+- `codex`, `codex:o3`, `codex:gpt-6.2-sol` (with `--reviewer-effort high`)
+- `agy`, `antigravity:gemini-4-neon` (with `--reviewer-effort high`)
 
 ## Custom directories & project context
 
@@ -49,7 +49,7 @@ python3 orchestrator.py code \
   --verify "pytest -q" \
   --author codex \
   --reviewer claude \
-  --max-rounds 3
+  --max-rounds 6
 
 # Start a review/fix loop on an already-started session (skip author, send fixes back to that session)
 python3 orchestrator.py spec "Add OAuth PKCE login" \

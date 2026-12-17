@@ -29,8 +29,86 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(
             adapters.AgentChoice.parse("codex:qwen:32b"), adapters.AgentChoice("codex", "qwen:32b")
         )
+        # Arbitrary model IDs containing @ or @effort= pass through verbatim
+        for raw_model in (
+            "claude-sonnet-4-5@20250929",
+            "custom-model@effort=high",
+            "custom-model@effort=preview",
+        ):
+            self.assertEqual(
+                adapters.AgentChoice.parse(f"codex:{raw_model}"),
+                adapters.AgentChoice("codex", raw_model, None),
+            )
+            self.assertEqual(
+                adapters.AgentChoice.parse(f"codex:{raw_model}", effort="HIGH"),
+                adapters.AgentChoice("codex", raw_model, "high"),
+            )
+        self.assertEqual(
+            adapters.AgentChoice.parse("claude", effort="HIGH"),
+            adapters.AgentChoice("claude", None, "high"),
+        )
+        self.assertEqual(adapters.AgentChoice("claude", "sonnet", "high").label(), "claude:sonnet")
+        self.assertEqual(adapters.AgentChoice("claude", None, "high").label(), "claude")
+        self.assertTrue(
+            adapters.AgentChoice("claude", "sonnet", "high").same_session_target(
+                adapters.AgentChoice("claude", "sonnet", "low")
+            )
+        )
+        self.assertFalse(
+            adapters.AgentChoice("claude", "sonnet", "high").same_session_target(
+                adapters.AgentChoice("claude", "opus", "high")
+            )
+        )
         with self.assertRaises(ValueError):
             adapters.AgentChoice.parse("unknown-agent")
+        for agent_raw, bad_effort in (
+            ("claude:sonnet", ""),
+            ("claude:sonnet", "ultra"),
+            ("codex", "max"),
+        ):
+            with self.assertRaises(ValueError):
+                adapters.AgentChoice.parse(agent_raw, effort=bad_effort)
+
+    def test_build_commands_forward_effort(self) -> None:
+        cmd_c, _ = adapters._build_command(
+            adapters.AgentChoice("claude", "sonnet", "high"), "code", "work", None, None, 60, None
+        )
+        self.assertEqual(cmd_c[cmd_c.index("--model") + 1], "sonnet")
+        self.assertEqual(cmd_c[cmd_c.index("--effort") + 1], "high")
+
+        cmd_a, _ = adapters._build_command(
+            adapters.AgentChoice("agy", "gemini-4-neon", "high"), "review", "check", SCHEMA, None, 60, None
+        )
+        self.assertEqual(cmd_a[cmd_a.index("--model") + 1], "gemini-4-neon")
+        self.assertEqual(cmd_a[cmd_a.index("--effort") + 1], "high")
+
+        cmd_x, _ = adapters._build_command(
+            adapters.AgentChoice("codex", "gpt-6.2-sol", "high"),
+            "review",
+            "check",
+            SCHEMA,
+            None,
+            60,
+            Path("out.txt"),
+        )
+        self.assertEqual(cmd_x[cmd_x.index("-m") + 1], "gpt-6.2-sol")
+        self.assertEqual(cmd_x[cmd_x.index("-c") + 1], "model_reasoning_effort=high")
+
+        cmd_xr, _ = adapters._build_command(
+            adapters.AgentChoice("codex", "gpt-6.2-sol", "high"),
+            "code",
+            "fix",
+            None,
+            "thr-9",
+            60,
+            Path("out.txt"),
+        )
+        self.assertEqual(cmd_xr[cmd_xr.index("-c") + 1], "model_reasoning_effort=high")
+
+    def test_default_max_rounds_is_six(self) -> None:
+        parser = orchestrator.build_parser()
+        self.assertEqual(parser.parse_args(["code", "task"]).max_rounds, 6)
+        self.assertEqual(parser.parse_args(["spec", "task", "--out", "s.md"]).max_rounds, 6)
 
     def test_build_commands_enforce_read_only_for_review(self) -> None:
         cmd_c, stdin_c = adapters._build_command(
@@ -292,10 +370,8 @@ class OrchestratorLoopTests(unittest.TestCase):
             self.assertEqual(calls[2]["resume_id"], "s-auth")
             self.assertIsNone(calls[3]["resume_id"])
 
-            ledgers = list((cwd / ".orchestrator" / "runs").glob("*.json"))
-            self.assertEqual(len(ledgers), 1)
-            saved = json.loads(ledgers[0].read_text(encoding="utf-8"))
-            self.assertEqual(saved["status"], "approved")
+            self.assertFalse((cwd / ".orchestrator" / "runs").exists())
+            self.assertFalse((cwd / ".orchestrator").exists())
 
     def test_cross_agent_fixer_does_not_reuse_author_session_and_respects_max_rounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -946,6 +1022,8 @@ class OrchestratorLoopTests(unittest.TestCase):
             calls: list[dict] = []
             answers = iter(["", "Use JWT with 15m TTL"])
 
+            mid_run_ledgers: list[dict] = []
+
             def fake_runner(agent, role, prompt, run_cwd, *, resume_id=None, private_input=None, **kw):
                 calls.append(
                     {"role": role, "prompt": prompt, "resume_id": resume_id, "private_input": private_input}
@@ -970,6 +1048,9 @@ class OrchestratorLoopTests(unittest.TestCase):
                     return adapters.RunResult(
                         agent.label(), [], 0, 0.1, "", structured=DONE, session_id="sess-qa"
                     )
+                ledgers = list((cwd / ".orchestrator" / "runs").glob("*.json"))
+                self.assertEqual(len(ledgers), 1)
+                mid_run_ledgers.append(json.loads(ledgers[0].read_text(encoding="utf-8")))
                 return adapters.RunResult(
                     agent.label(),
                     [],
@@ -995,13 +1076,12 @@ class OrchestratorLoopTests(unittest.TestCase):
             self.assertEqual(calls[1]["resume_id"], "sess-qa")
             self.assertEqual(calls[1]["private_input"], "Use JWT with 15m TTL")
 
-            ledgers = list((cwd / ".orchestrator" / "runs").glob("*.json"))
-            saved = json.loads(ledgers[0].read_text(encoding="utf-8"))
-            self.assertEqual(saved["status"], "approved")
+            saved = mid_run_ledgers[0]
             human_steps = [s for s in saved["steps"] if s["step"].startswith("author-human-")]
             self.assertEqual(len(human_steps), 1)
             self.assertTrue(human_steps[0]["reply_received"])
             self.assertNotIn("reply", human_steps[0])
+            self.assertFalse((cwd / ".orchestrator" / "runs").exists())
 
     def test_human_qa_stateless_fallback_and_abort_marks_needs_human(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1134,6 +1214,8 @@ class OrchestratorLoopTests(unittest.TestCase):
 
             # End-to-end: even if the author echoes an unmarked private reply in summary,
             # it must not appear in terminal output, ledger, or the reviewer prompt.
+            mid_run_ledger_text: list[str] = []
+
             def fake_runner(agent, role, prompt, run_cwd, *, private_input=None, **kw):
                 seen_prompts.append((role, prompt))
                 raw_cmd = ["agy", "-p", prompt, "--output-format", "json"] if agent.name == "agy" else [agent.name]
@@ -1166,6 +1248,9 @@ class OrchestratorLoopTests(unittest.TestCase):
                         },
                         session_id="agy-1",
                     )
+                ledgers = list((repo / ".orchestrator" / "runs").glob("*.json"))
+                self.assertEqual(len(ledgers), 1)
+                mid_run_ledger_text.append(ledgers[0].read_text(encoding="utf-8"))
                 return adapters.RunResult(
                     agent.label(),
                     raw_cmd,
@@ -1191,16 +1276,15 @@ class OrchestratorLoopTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("separate login/auth flow", seen_prompts[0][1])
 
-            # Neither terminal output, ledger, nor reviewer prompt contains the private reply
+            # Neither terminal output, mid-run ledger, nor reviewer prompt contains the private reply
             self.assertNotIn(unmarked_secret, stderr_buf.getvalue())
-            ledgers = list((repo / ".orchestrator" / "runs").glob("*.json"))
-            self.assertEqual(len(ledgers), 1)
-            ledger_text = ledgers[0].read_text(encoding="utf-8")
+            ledger_text = mid_run_ledger_text[0]
             self.assertNotIn(unmarked_secret, ledger_text)
             saved = json.loads(ledger_text)
             agy_steps = [s for s in saved["steps"] if s.get("agent") == "agy"]
             for step in agy_steps:
                 self.assertEqual(step["cmd"][:3], ["agy", "-p", "<prompt>"])
+            self.assertFalse((repo / ".orchestrator" / "runs").exists())
 
             review_prompt = seen_prompts[2][1]
             self.assertNotIn(".orchestrator/runs", review_prompt)
@@ -1680,6 +1764,7 @@ class OrchestratorLoopTests(unittest.TestCase):
 
             # Run 2 resumes the session; agent echoes the earlier private reply in its summary
             stderr_buf = io.StringIO()
+            mid_run_ledger_2: list[str] = []
 
             def run2_runner(agent, role, prompt, run_cwd, **kw):
                 if role == "spec":
@@ -1697,6 +1782,9 @@ class OrchestratorLoopTests(unittest.TestCase):
                         },
                         session_id="priv-sess-1",
                     )
+                all_ledgers = sorted((cwd / ".orchestrator" / "runs").glob("*.json"))
+                ledger_2 = [p for p in all_ledgers if p != ledger_1][0]
+                mid_run_ledger_2.append(ledger_2.read_text(encoding="utf-8"))
                 return adapters.RunResult(
                     agent.label(),
                     [],
@@ -1715,9 +1803,8 @@ class OrchestratorLoopTests(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             self.assertNotIn(prior_secret, stderr_buf.getvalue())
-            all_ledgers = sorted((cwd / ".orchestrator" / "runs").glob("*.json"))
-            ledger_2 = [p for p in all_ledgers if p != ledger_1][0]
-            self.assertNotIn(prior_secret, ledger_2.read_text(encoding="utf-8"))
+            self.assertNotIn(prior_secret, mid_run_ledger_2[0])
+            self.assertFalse((cwd / ".orchestrator" / "runs").exists())
 
     def test_replacement_fixer_receives_saved_review_findings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2719,6 +2806,399 @@ class OrchestratorLoopTests(unittest.TestCase):
             self.assertIn("[usage-limit]", err_out)
             self.assertIn("review", err_out)
             self.assertIn("--reviewer claude", err_out)
+
+    def test_effort_change_preserves_session_continuity_and_at_model_ids(self) -> None:
+        # 1. --session accepts author and fixer differing only in effort, rejects different models
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "1\n"})
+            (repo / "a.py").write_text("2\n", encoding="utf-8")
+            rc_ok = orchestrator.main(
+                [
+                    "code",
+                    "Check patch",
+                    "--dir",
+                    str(repo),
+                    "--session",
+                    "ext-1",
+                    "--author",
+                    "claude:sonnet",
+                    "--author-effort",
+                    "high",
+                    "--fixer",
+                    "claude:sonnet",
+                    "--fixer-effort",
+                    "low",
+                    "--reviewer",
+                    "codex:gpt-6.2-sol",
+                    "--reviewer-effort",
+                    "high",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            rc_bad = orchestrator.main(
+                [
+                    "code",
+                    "Check patch",
+                    "--dir",
+                    str(repo),
+                    "--session",
+                    "ext-1",
+                    "--author",
+                    "claude:sonnet",
+                    "--author-effort",
+                    "high",
+                    "--fixer",
+                    "claude:opus",
+                    "--fixer-effort",
+                    "high",
+                    "--dry-run",
+                ]
+            )
+            self.assertEqual(rc_bad, 2)
+
+        # 2. Normal code fix loop reuses author session when only effort differs
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            calls: list[tuple[str, str | None, str | None]] = []
+            review_count = 0
+
+            def loop_runner(agent, role, prompt, run_cwd, **kw):
+                nonlocal review_count
+                calls.append((role, agent.effort, kw.get("resume_id")))
+                if role == "code":
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-1")
+                review_count += 1
+                if review_count == 1:
+                    verdict = {
+                        "approved": False,
+                        "summary": "Fix value",
+                        "blocking": [{"location": "a.py:1", "issue": "wrong", "suggested_fix": "fix"}],
+                        "non_blocking": [],
+                    }
+                else:
+                    verdict = {"approved": True, "summary": "Good", "blocking": [], "non_blocking": []}
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=verdict)
+
+            rc = orchestrator.run_code(
+                prompt="Update v",
+                spec_path=None,
+                verify_cmd=None,
+                author=adapters.AgentChoice("claude", "sonnet", "high"),
+                reviewer=adapters.AgentChoice("codex", "gpt-6.2-sol", "high"),
+                fixer=adapters.AgentChoice("claude", "sonnet", "low"),
+                cwd=repo,
+                runner=loop_runner,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                calls,
+                [
+                    ("code", "high", None),
+                    ("review", "high", None),
+                    ("code", "low", "auth-1"),
+                    ("review", "high", None),
+                ],
+            )
+
+        # 3. run_resume with changed --author-effort preserves pending author turn + session_id
+        #    and keeps literal @effort=... model IDs intact across ledger save/resume.
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            spec_path = cwd / "spec.md"
+            asks_human = {
+                "status": "needs_human",
+                "summary": "Need region",
+                "questions": ["Use us-central1?"],
+            }
+
+            def first_runner(agent, role, prompt, run_cwd, **kw):
+                return adapters.RunResult(
+                    agent.label(), [], 0, 0.1, "", structured=asks_human, session_id="sess-vtx-1"
+                )
+
+            with self.assertRaises(orchestrator.HumanInputRequired):
+                orchestrator.run_spec(
+                    prompt="Write deploy spec",
+                    out_path=spec_path,
+                    author=adapters.AgentChoice.parse("claude:custom-model@effort=preview", effort="max"),
+                    reviewer=adapters.AgentChoice.parse("codex:custom-model@effort=high", effort="high"),
+                    fixer=adapters.AgentChoice.parse("claude:custom-model@effort=preview", effort="max"),
+                    cwd=cwd,
+                    runner=first_runner,
+                    input_fn=lambda _: "q",
+                )
+
+            ledger = next((cwd / ".orchestrator" / "runs").glob("*.json"))
+            saved_text = ledger.read_text(encoding="utf-8")
+            saved = json.loads(saved_text)
+            self.assertEqual(saved["meta"]["author"], "claude:custom-model@effort=preview")
+            self.assertEqual(saved["meta"]["author_effort"], "max")
+            self.assertEqual(saved["meta"]["reviewer"], "codex:custom-model@effort=high")
+            self.assertEqual(saved["meta"]["reviewer_effort"], "high")
+
+            resumed_calls: list[tuple[str, str | None, str | None, str | None]] = []
+
+            def resume_runner(agent, role, prompt, run_cwd, **kw):
+                resumed_calls.append((role, agent.model, agent.effort, kw.get("resume_id")))
+                if role == "spec":
+                    spec_path.write_text("# Deploy\n", encoding="utf-8")
+                    return adapters.RunResult(
+                        agent.label(), [], 0, 0.1, "", structured=DONE, session_id="sess-vtx-1"
+                    )
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured={"approved": True, "summary": "ok", "blocking": [], "non_blocking": []},
+                )
+
+            rc = orchestrator.run_resume(
+                ledger_path=ledger,
+                author_effort_override="low",
+                fixer_effort_override="low",
+                runner=resume_runner,
+                input_fn=lambda _: "yes",
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse((cwd / ".orchestrator" / "runs").exists())
+            self.assertEqual(
+                resumed_calls,
+                [
+                    ("spec", "custom-model@effort=preview", "low", "sess-vtx-1"),
+                    ("review", "custom-model@effort=high", "high", None),
+                ],
+            )
+
+            # Switching author backend on resume drops incompatible saved effort (claude max -> codex None)
+            ledger_copy = cwd / "saved-ledger.json"
+            ledger_copy.write_text(saved_text, encoding="utf-8")
+            swapped_calls: list[tuple[str, str, str | None]] = []
+
+            def swapped_runner(agent, role, prompt, run_cwd, **kw):
+                swapped_calls.append((role, agent.name, agent.effort))
+                if role == "spec":
+                    spec_path.write_text("# Deploy\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="codex-1")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured={"approved": True, "summary": "ok", "blocking": [], "non_blocking": []},
+                )
+
+            rc_swap = orchestrator.run_resume(
+                ledger_path=ledger_copy,
+                author_override="codex",
+                fixer_override="codex",
+                runner=swapped_runner,
+            )
+            self.assertEqual(rc_swap, 0)
+            self.assertEqual(swapped_calls, [("spec", "codex", None), ("review", "codex", "high")])
+            self.assertTrue(ledger_copy.exists())
+            self.assertFalse((cwd / ".orchestrator" / "runs").exists())
+
+        # 4. run_resume with changed --fixer-effort preserves pending fixer session_id
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "1\n"})
+            (repo / "a.py").write_text("2\n", encoding="utf-8")
+            ledger_dir = repo / ".orchestrator" / "runs"
+            ledger_dir.mkdir(parents=True, exist_ok=True)
+            ledger_file = ledger_dir / "pending-fixer.json"
+            ledger_file.write_text(
+                json.dumps(
+                    {
+                        "task": "code",
+                        "status": "needs_human",
+                        "meta": {
+                            "cwd": str(repo),
+                            "extra_dirs": [],
+                            "prompt": "Fix bug",
+                            "author": "claude:sonnet",
+                            "author_effort": "high",
+                            "reviewer": "codex",
+                            "fixer": "claude:sonnet",
+                            "fixer_effort": "high",
+                            "max_rounds": 3,
+                            "resumed_review": True,
+                        },
+                        "steps": [
+                            {
+                                "step": "review-1",
+                                "agent": "codex",
+                                "verdict": {
+                                    "approved": False,
+                                    "summary": "Clarify behavior",
+                                    "blocking": [{"location": "a.py:1", "issue": "edge", "suggested_fix": "handle"}],
+                                    "non_blocking": [],
+                                },
+                            },
+                            {
+                                "step": "fix-1",
+                                "agent": "claude:sonnet",
+                                "session_id": "fix-sess-9",
+                                "turn": {
+                                    "status": "needs_human",
+                                    "summary": "Need decision",
+                                    "questions": ["Return 0 or raise?"],
+                                },
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fixer_resumes: list[tuple[str, str | None, str | None]] = []
+
+            def fix_resume_runner(agent, role, prompt, run_cwd, **kw):
+                fixer_resumes.append((role, agent.effort, kw.get("resume_id")))
+                if role == "code":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-sess-9")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured={"approved": True, "summary": "ok", "blocking": [], "non_blocking": []},
+                )
+
+            rc = orchestrator.run_resume(
+                ledger_path=ledger_file,
+                fixer_effort_override="low",
+                runner=fix_resume_runner,
+                input_fn=lambda _: "return 0",
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(fixer_resumes, [("code", "low", "fix-sess-9"), ("review", None, None)])
+
+    def test_approved_run_cleans_up_own_ledgers_and_preserves_unrelated_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "1\n"})
+            project_md = repo / ".orchestrator" / "project.md"
+            project_md.parent.mkdir(parents=True)
+            project_md.write_text("Keep this project context.\n", encoding="utf-8")
+
+            # Task A pauses on needs_human, leaving its recovery ledger in .orchestrator/runs/
+            def pause_a_runner(agent, role, prompt, run_cwd, **kw):
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured={"status": "needs_human", "summary": "Paused A", "questions": ["Proceed?"]},
+                    session_id="sess-a",
+                )
+
+            with self.assertRaises(orchestrator.HumanInputRequired):
+                orchestrator.run_code(
+                    prompt="Task A",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    runner=pause_a_runner,
+                    input_fn=lambda _: "q",
+                )
+            task_a_ledger = next((repo / ".orchestrator" / "runs").glob("*.json"))
+
+            # dry-run must not remove Task A's ledger
+            rc_dry = orchestrator.run_code(
+                prompt="Preview",
+                spec_path=None,
+                verify_cmd=None,
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=repo,
+                dry_run=True,
+            )
+            self.assertEqual(rc_dry, 0)
+            self.assertTrue(task_a_ledger.exists())
+
+            # Task B finishes and is approved in the same repo -> removes only Task B's ledger;
+            # Task A's recovery ledger and .orchestrator/project.md must stay intact.
+            def ok_runner(agent, role, prompt, run_cwd, **kw):
+                if role == "code":
+                    (repo / "a.py").write_text("2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="s-b")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured={"approved": True, "summary": "ok", "blocking": [], "non_blocking": []},
+                )
+
+            rc_b = orchestrator.run_code(
+                prompt="Task B",
+                spec_path=None,
+                verify_cmd=None,
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=repo,
+                runner=ok_runner,
+            )
+            self.assertEqual(rc_b, 0)
+            self.assertEqual(list((repo / ".orchestrator" / "runs").glob("*.json")), [task_a_ledger])
+            self.assertTrue(project_md.exists())
+
+            # Now resume Task A to approval -> removes both Task A's resumed ledger and original
+            # recovery ledger, then removes the now-empty .orchestrator/runs while keeping project.md.
+            rc_a = orchestrator.run_resume(
+                ledger_path=task_a_ledger,
+                runner=ok_runner,
+                input_fn=lambda _: "yes",
+            )
+            self.assertEqual(rc_a, 0)
+            self.assertFalse((repo / ".orchestrator" / "runs").exists())
+            self.assertTrue(project_md.exists())
+            self.assertEqual(project_md.read_text(encoding="utf-8"), "Keep this project context.\n")
+
+            # Untrusted resumed_ledgers entries inside a checkpoint JSON must never be deleted
+            runs_dir = repo / ".orchestrator" / "runs"
+            runs_dir.mkdir(parents=True)
+            unrelated_ledger = runs_dir / "unrelated-task.json"
+            unrelated_ledger.write_text('{"status": "needs_human"}\n', encoding="utf-8")
+            crafted_ledger = runs_dir / "crafted.json"
+            crafted_ledger.write_text(
+                json.dumps(
+                    {
+                        "task": "code",
+                        "status": "needs_human",
+                        "meta": {
+                            "cwd": str(repo),
+                            "extra_dirs": [],
+                            "prompt": "Crafted",
+                            "author": "claude",
+                            "reviewer": "codex",
+                            "fixer": "claude",
+                            "max_rounds": 3,
+                            "resumed_ledgers": [str(unrelated_ledger)],
+                        },
+                        "steps": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_crafted = orchestrator.run_resume(ledger_path=crafted_ledger, runner=ok_runner)
+            self.assertEqual(rc_crafted, 0)
+            self.assertFalse(crafted_ledger.exists())
+            self.assertTrue(unrelated_ledger.exists())
 
 
 if __name__ == "__main__":

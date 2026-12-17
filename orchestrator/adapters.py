@@ -55,24 +55,52 @@ AGENT_ALIASES = {
     "antigravity": "agy",
 }
 
+VALID_EFFORTS: dict[str, tuple[str, ...]] = {
+    "claude": ("low", "medium", "high", "xhigh", "max"),
+    "codex": ("none", "minimal", "low", "medium", "high", "xhigh"),
+    "agy": ("none", "low", "medium", "high", "xhigh", "max"),
+}
+
 
 @dataclass(frozen=True)
 class AgentChoice:
     name: str  # canonical: claude | codex | agy
     model: str | None = None
+    effort: str | None = None
 
     @classmethod
-    def parse(cls, raw: str) -> "AgentChoice":
+    def parse(cls, raw: str, *, effort: str | None = None) -> "AgentChoice":
         name_part, sep, model_part = raw.strip().partition(":")
         canonical = AGENT_ALIASES.get(name_part.lower())
         if not canonical:
             supported = ", ".join(sorted(AGENT_ALIASES))
             raise ValueError(f"Unknown agent {raw!r}. Supported: {supported}")
+        norm_effort: str | None = None
+        if effort is not None:
+            norm_effort = effort.strip().lower()
+            allowed = VALID_EFFORTS[canonical]
+            if norm_effort not in allowed:
+                raise ValueError(
+                    f"Invalid effort {norm_effort!r} for {canonical}. Supported: {', '.join(allowed)}"
+                )
         model = model_part.strip() if sep and model_part.strip() else None
-        return cls(name=canonical, model=model)
+        return cls(name=canonical, model=model, effort=norm_effort)
 
     def label(self) -> str:
         return f"{self.name}:{self.model}" if self.model else self.name
+
+    def session_identity(self) -> tuple[str, str | None]:
+        return (self.name, self.model)
+
+    def same_session_target(self, other: "AgentChoice | str | None") -> bool:
+        if isinstance(other, str):
+            try:
+                other = AgentChoice.parse(other)
+            except ValueError:
+                return False
+        if not isinstance(other, AgentChoice):
+            return False
+        return self.session_identity() == other.session_identity()
 
 
 @dataclass
@@ -133,6 +161,8 @@ def _build_command(
             cmd += ["--add-dir", str(d)]
         if agent.model:
             cmd += ["--model", agent.model]
+        if agent.effort:
+            cmd += ["--effort", agent.effort]
         if resume_id:
             cmd += ["--resume", resume_id]
         if schema_path:
@@ -164,6 +194,8 @@ def _build_command(
             cmd += ["--add-dir", str(d)]
         if agent.model:
             cmd += ["--model", agent.model]
+        if agent.effort:
+            cmd += ["--effort", agent.effort]
         if resume_id:
             cmd += ["--resume", resume_id]
         if schema_path:
@@ -185,6 +217,8 @@ def _build_command(
             cmd.append("--skip-git-repo-check")
         if agent.model:
             cmd += ["-m", agent.model]
+        if agent.effort:
+            cmd += ["-c", f"model_reasoning_effort={agent.effort}"]
         if schema_path:
             cmd += ["--output-schema", str(schema_path)]
         if codex_out_path:

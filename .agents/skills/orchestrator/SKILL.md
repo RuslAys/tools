@@ -17,8 +17,8 @@ Operate [orchestrator.py](../../../orchestrator/orchestrator.py) (`orchestrator/
 Gather only what is missing (use defaults when the user does not specify):
 - **Mode**: `spec` (requires `--out`), `code` (requires prompt and/or `--spec`, optional `--verify`), `review` (one-shot), or `resume` (requires ledger path).
 - **Directories & context**: target `--dir` (default `.`), any `--add-dir` paths, and `--project "<summary>"` or `--project-file <path>` (`<dir>/.orchestrator/project.md` auto-loads if present).
-- **Agents per role**: `--author` (default `claude`), `--reviewer` (default `codex`), `--fixer` (defaults to `--author`). Supports `claude`, `codex`, `agy` (`antigravity`), and optional `:model` (e.g. `claude:opus`, `codex:gpt-5.4`, `agy:gemini-4-neon`). Prefer distinct agents for author and reviewer.
-- **Limits**: `--max-rounds` (default `3`), `--timeout` (default `600`).
+- **Agents per role**: `--author` (default `claude`), `--reviewer` (default `codex`), `--fixer` (defaults to `--author`), plus optional `--author-effort`, `--reviewer-effort`, `--fixer-effort`. Supports `claude`, `codex`, `agy` (`antigravity`), and optional `:model` (e.g. `--author claude:sonnet --author-effort high --reviewer codex:gpt-6.2-sol --reviewer-effort high`). Prefer distinct agents for author and reviewer.
+- **Limits**: `--max-rounds` (default `6`), `--timeout` (default `600`).
 
 When paths or flags are uncertain, validate first with `--dry-run` (no tokens spent, no files written).
 
@@ -29,23 +29,23 @@ ORCH=orchestrator/orchestrator.py
 
 # Spec + review/fix loop
 python3 "$ORCH" spec "<task>" --out specs/<name>.md \
-  --dir <repo> --author claude --reviewer codex --max-rounds 3
+  --dir <repo> --author claude --reviewer codex --max-rounds 6
 
 # Code + optional verify gate + review/fix loop
 python3 "$ORCH" code "<task>" --spec specs/<name>.md \
   --dir <repo> --verify "<test cmd>" \
-  --author claude --reviewer codex --max-rounds 3
+  --author claude --reviewer codex --max-rounds 6
 
 # Start review/fix loop directly on an already-started session (skips author; sends fixes back to --session)
 python3 "$ORCH" code "<task>" --dir <repo> \
   --session <session-id> [--base <git-ref>] \
-  --fixer claude --reviewer codex --max-rounds 3
+  --fixer claude --reviewer codex --max-rounds 6
 
 # One-shot read-only review
 python3 "$ORCH" review --dir <repo> --reviewer codex
 
 # Resume stopped run with new limit or swapped agent
-python3 "$ORCH" resume <ledger.json> [--max-rounds N] [--author A] [--reviewer R] [--fixer F]
+python3 "$ORCH" resume <ledger.json> [--max-rounds N] [--author A] [--author-effort E] [--reviewer R] [--reviewer-effort E] [--fixer F] [--fixer-effort E]
 ```
 
 ## 3. Manage Outcomes and Recovery
@@ -54,7 +54,7 @@ Run the command and inspect both the exit code and the saved ledger in `<dir>/.o
 
 | Exit | Ledger `status` | What to do |
 | :--- | :--- | :--- |
-| `0` | `approved` | Report completion: target file/diff summary, rounds taken, and ledger path. |
+| `0` | `approved` | Report completion: target file/diff summary and rounds taken (the approved run's new ledger and any local checkpoint passed directly to `resume` are removed automatically, along with `.orchestrator/runs/` when empty). |
 | `1` | `max_rounds_exceeded` or `verify_failed` | Summarize the remaining blocking issues (or failing verify tail) from `[human-decision]` and present the printed `resume <ledger> --max-rounds <N>` command. Ask the user whether to rerun, raise `--max-rounds`, or swap `--fixer`/`--reviewer`. |
 | `2` | `usage_limit_exceeded` | Report the exhausted agent and `[usage-limit]` detail. Present the printed `resume <ledger> --author/--reviewer/--fixer <alt>` (or `review --reviewer <alt>`) command and ask the user before switching agents. |
 | `2` | `needs_human` | In non-TTY shells the orchestrator stops cleanly instead of hanging. Read the agent's questions from the output/ledger, ask the user in chat (remind them not to paste secrets—run login/auth commands separately), then rerun or resume once answered. |

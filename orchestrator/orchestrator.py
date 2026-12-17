@@ -41,6 +41,7 @@ GIT_RUN_EXCLUDE_PATHSPECS = (
 )
 MAX_INLINE_DIFF_CHARS = 16_000
 MAX_HUMAN_ROUNDS = 10
+DEFAULT_MAX_ROUNDS = 6
 HANDOFF_INSTRUCTION = (
     "If you need a user decision, clarification, or manual action before finishing, "
     "set status='needs_human' and list concrete items in `questions` instead of guessing. "
@@ -431,6 +432,22 @@ class RunLedger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(self.data, indent=2) + "\n", encoding="utf-8")
 
+    def cleanup(self, extra_ledger: Path | None = None) -> None:
+        runs_dir = self.path.parent
+        targets: list[Path] = [self.path]
+        if extra_ledger is not None:
+            targets.append(extra_ledger)
+        for path in targets:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        for directory in (runs_dir, runs_dir.parent):
+            try:
+                directory.rmdir()
+            except OSError:
+                break
+
 
 def _log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
@@ -484,7 +501,7 @@ def _print_usage_limit_handoff(
         flag_builder = lambda alt: ["--fixer", alt]
     else:
         alts = _alternative_agents(failed_agent.name, prefer_avoid=reviewer.name)
-        if fixer == author:
+        if fixer.same_session_target(author):
             flag_builder = lambda alt: ["--author", alt, "--fixer", alt]
         else:
             flag_builder = lambda alt: ["--author", alt]
@@ -878,7 +895,7 @@ def run_spec(
     extra_dirs: tuple[Path, ...] = (),
     project_text: str | None = None,
     project_file: Path | None = None,
-    max_rounds: int = 3,
+    max_rounds: int = DEFAULT_MAX_ROUNDS,
     timeout_s: int = 600,
     dry_run: bool = False,
     runner: Callable[..., RunResult] | None = None,
@@ -891,6 +908,7 @@ def run_spec(
     initial_pending_fixer_context: str | None = None,
     initial_decisions: list[str] | None = None,
     initial_has_private_replies: bool = False,
+    resumed_ledger: Path | None = None,
 ) -> int:
     active_runner = runner or run_agent
     out_path = out_path.expanduser()
@@ -915,8 +933,11 @@ def run_spec(
             "prompt": prompt,
             "out": str(resolved_out),
             "author": author.label(),
+            "author_effort": author.effort,
             "reviewer": reviewer.label(),
+            "reviewer_effort": reviewer.effort,
             "fixer": fixer.label(),
+            "fixer_effort": fixer.effort,
             "max_rounds": max_rounds,
             "resumed_review": skip_author,
             "initial_session_id": initial_author_session,
@@ -965,7 +986,7 @@ def run_spec(
                     input_fn=input_fn,
                 )
                 ledger.data["meta"]["pending_fixer_context"] = None
-                if fixer == author:
+                if fixer.same_session_target(author):
                     needs_task_context = False
                     if fix_session:
                         author_session = fix_session
@@ -1034,9 +1055,10 @@ def run_spec(
             _print_verdict(round_num, max_rounds, verdict)
 
             if verdict["approved"]:
-                ledger.finish("approved", flush=not dry_run)
+                ledger.finish("approved", flush=False)
                 if not dry_run:
-                    _log(f"Done. Ledger: {ledger.path}")
+                    ledger.cleanup(resumed_ledger)
+                    _log("Done.")
                 return 0
 
             if round_num == max_rounds:
@@ -1048,7 +1070,7 @@ def run_spec(
 
             current_step = f"fix-{round_num}"
             current_agent = fixer
-            same_agent = fixer == author and bool(author_session)
+            same_agent = fixer.same_session_target(author) and bool(author_session)
             include_context = (not same_agent) or needs_task_context
             fix_prompt = (
                 (project_block if include_context else "")
@@ -1135,7 +1157,7 @@ def run_code(
     project_text: str | None = None,
     project_file: Path | None = None,
     base_ref: str | None = None,
-    max_rounds: int = 3,
+    max_rounds: int = DEFAULT_MAX_ROUNDS,
     timeout_s: int = 600,
     dry_run: bool = False,
     runner: Callable[..., RunResult] | None = None,
@@ -1149,6 +1171,7 @@ def run_code(
     initial_repo_baselines: dict[Path, str | None] | None = None,
     initial_decisions: list[str] | None = None,
     initial_has_private_replies: bool = False,
+    resumed_ledger: Path | None = None,
 ) -> int:
     active_runner = runner or run_agent
     if not prompt and not spec_path:
@@ -1228,8 +1251,11 @@ def run_code(
             "verify": verify_cmd,
             "repo_baselines": {str(k): v for k, v in repo_baselines.items()},
             "author": author.label(),
+            "author_effort": author.effort,
             "reviewer": reviewer.label(),
+            "reviewer_effort": reviewer.effort,
             "fixer": fixer.label(),
+            "fixer_effort": fixer.effort,
             "max_rounds": max_rounds,
             "resumed_review": skip_author,
             "initial_session_id": initial_author_session,
@@ -1278,7 +1304,7 @@ def run_code(
                     input_fn=input_fn,
                 )
                 ledger.data["meta"]["pending_fixer_context"] = None
-                if fixer == author:
+                if fixer.same_session_target(author):
                     needs_task_context = False
                     if fix_session:
                         author_session = fix_session
@@ -1334,7 +1360,7 @@ def run_code(
                         return 1
                     current_step = f"fix-verify-{round_num}"
                     current_agent = fixer
-                    same_agent = fixer == author and bool(author_session)
+                    same_agent = fixer.same_session_target(author) and bool(author_session)
                     include_context = (not same_agent) or needs_task_context
                     fix_prompt = (
                         (project_block if include_context else "")
@@ -1403,9 +1429,10 @@ def run_code(
             _print_verdict(round_num, max_rounds, verdict)
 
             if verdict["approved"]:
-                ledger.finish("approved", flush=not dry_run)
+                ledger.finish("approved", flush=False)
                 if not dry_run:
-                    _log(f"Done. Ledger: {ledger.path}")
+                    ledger.cleanup(resumed_ledger)
+                    _log("Done.")
                 return 0
 
             if round_num == max_rounds:
@@ -1417,7 +1444,7 @@ def run_code(
 
             current_step = f"fix-{round_num}"
             current_agent = fixer
-            same_agent = fixer == author and bool(author_session)
+            same_agent = fixer.same_session_target(author) and bool(author_session)
             include_context = (not same_agent) or needs_task_context
             fix_prompt = (
                 (project_block if include_context else "")
@@ -1569,6 +1596,24 @@ def run_review(
     return 0 if verdict["approved"] else 1
 
 
+def _resolve_resumed_agent(
+    saved_raw: str,
+    saved_effort: Any,
+    agent_override: str | None,
+    effort_override: str | None,
+) -> AgentChoice:
+    saved_choice = AgentChoice.parse(saved_raw)
+    target_raw = agent_override or saved_raw
+    target_choice = AgentChoice.parse(target_raw)
+    if effort_override is not None:
+        effort: str | None = effort_override
+    elif target_choice.name == saved_choice.name and isinstance(saved_effort, str) and saved_effort.strip():
+        effort = saved_effort
+    else:
+        effort = None
+    return AgentChoice.parse(target_raw, effort=effort)
+
+
 def run_resume(
     *,
     ledger_path: Path,
@@ -1576,6 +1621,9 @@ def run_resume(
     author_override: str | None = None,
     reviewer_override: str | None = None,
     fixer_override: str | None = None,
+    author_effort_override: str | None = None,
+    reviewer_effort_override: str | None = None,
+    fixer_effort_override: str | None = None,
     timeout_s: int = 600,
     dry_run: bool = False,
     runner: Callable[..., RunResult] | None = None,
@@ -1613,10 +1661,16 @@ def run_resume(
             raise FileNotFoundError(f"Ledger additional directory no longer exists: {p}")
         extra_dirs.append(p)
 
-    author = AgentChoice.parse(author_override or meta["author"])
-    reviewer = AgentChoice.parse(reviewer_override or meta["reviewer"])
-    fixer = AgentChoice.parse(fixer_override or meta["fixer"])
-    rounds = max_rounds if max_rounds is not None else int(meta.get("max_rounds", 3))
+    author = _resolve_resumed_agent(
+        meta["author"], meta.get("author_effort"), author_override, author_effort_override
+    )
+    reviewer = _resolve_resumed_agent(
+        meta["reviewer"], meta.get("reviewer_effort"), reviewer_override, reviewer_effort_override
+    )
+    fixer = _resolve_resumed_agent(
+        meta["fixer"], meta.get("fixer_effort"), fixer_override, fixer_effort_override
+    )
+    rounds = max_rounds if max_rounds is not None else int(meta.get("max_rounds", DEFAULT_MAX_ROUNDS))
     if rounds < 1:
         raise ValueError("--max-rounds must be >= 1")
 
@@ -1634,7 +1688,7 @@ def run_resume(
     # a pending fixer, and whether any prior session received private user input.
     last_author_session = (
         str(meta["initial_session_id"])
-        if meta.get("initial_session_id") and author.label() == meta["author"]
+        if meta.get("initial_session_id") and author.same_session_target(meta["author"])
         else None
     )
     pending_author_turn: dict[str, Any] | None = None
@@ -1652,7 +1706,7 @@ def run_resume(
         step_sid = str(step["session_id"]) if step.get("session_id") else None
         if step.get("reply_received") and not step.get("decision_shared"):
             has_private_replies = True
-        if not step_name.startswith("review-") and step_agent == author.label() and step_sid:
+        if not step_name.startswith("review-") and author.same_session_target(step_agent) and step_sid:
             last_author_session = step_sid
 
         if step_name.startswith("review-") and isinstance(step.get("verdict"), dict):
@@ -1666,7 +1720,7 @@ def run_resume(
             )
 
         turn_obj = step.get("turn") if isinstance(step.get("turn"), dict) else None
-        if not author_completed and step_name.startswith("author") and step_agent == author.label() and turn_obj:
+        if not author_completed and step_name.startswith("author") and author.same_session_target(step_agent) and turn_obj:
             if turn_obj.get("status") == "needs_human":
                 pending_author_turn = turn_obj
             elif turn_obj.get("status") == "done":
@@ -1674,7 +1728,7 @@ def run_resume(
         if author_completed and step_name.startswith("fix") and turn_obj:
             if turn_obj.get("status") == "needs_human":
                 pending_fixer_turn = turn_obj
-                pending_fixer_session = step_sid if step_agent == fixer.label() else None
+                pending_fixer_session = step_sid if fixer.same_session_target(step_agent) else None
             elif turn_obj.get("status") == "done":
                 pending_fixer_turn = None
                 pending_fixer_session = None
@@ -1682,6 +1736,17 @@ def run_resume(
 
     raw_decisions = meta.get("approved_decisions", [])
     approved_decisions = [str(d) for d in raw_decisions if isinstance(d, str) and d.strip()] if isinstance(raw_decisions, list) else []
+
+    runs_dir_resolved = (cwd / ".orchestrator" / "runs").resolve()
+    resumed_ledger = (
+        resolved_ledger
+        if (
+            not ledger_path.expanduser().is_symlink()
+            and resolved_ledger.parent == runs_dir_resolved
+            and resolved_ledger.suffix == ".json"
+        )
+        else None
+    )
 
     project_file = Path(meta["project_file"]) if meta.get("project_file") else None
     project_text = meta.get("project_text")
@@ -1712,6 +1777,7 @@ def run_resume(
             initial_pending_fixer_context=pending_fixer_context if pending_fixer_turn else None,
             initial_decisions=approved_decisions,
             initial_has_private_replies=has_private_replies,
+            resumed_ledger=resumed_ledger,
         )
 
     raw_baselines = meta.get("repo_baselines")
@@ -1745,6 +1811,7 @@ def run_resume(
         initial_repo_baselines=baselines,
         initial_decisions=approved_decisions,
         initial_has_private_replies=has_private_replies,
+        resumed_ledger=resumed_ledger,
     )
 
 
@@ -1774,10 +1841,34 @@ def _add_common_flags(p: argparse.ArgumentParser, *, with_loop: bool) -> None:
     p.add_argument("--timeout", type=int, default=600, help="Per-step timeout in seconds")
     p.add_argument("--dry-run", action="store_true", help="Print plan without executing agent CLIs")
     if with_loop:
-        p.add_argument("--author", default=None, help="Author agent[:model] (claude|codex|agy; default claude)")
-        p.add_argument("--reviewer", default="codex", help="Reviewer agent[:model] (claude|codex|agy)")
-        p.add_argument("--fixer", default=None, help="Fixer agent[:model] (defaults to --author)")
-        p.add_argument("--max-rounds", type=int, default=3, help="Max review/fix rounds (>=1)")
+        p.add_argument(
+            "--author",
+            default=None,
+            help="Author agent[:model] (claude|codex|agy; default claude)",
+        )
+        p.add_argument("--author-effort", default=None, help="Optional reasoning effort for --author")
+        p.add_argument(
+            "--reviewer",
+            default="codex",
+            help="Reviewer agent[:model] (claude|codex|agy)",
+        )
+        p.add_argument("--reviewer-effort", default=None, help="Optional reasoning effort for --reviewer")
+        p.add_argument(
+            "--fixer",
+            default=None,
+            help="Fixer agent[:model] (defaults to --author)",
+        )
+        p.add_argument(
+            "--fixer-effort",
+            default=None,
+            help="Optional reasoning effort for --fixer (inherits --author-effort when --fixer is omitted)",
+        )
+        p.add_argument(
+            "--max-rounds",
+            type=int,
+            default=DEFAULT_MAX_ROUNDS,
+            help=f"Max review/fix rounds (>=1, default {DEFAULT_MAX_ROUNDS})",
+        )
         p.add_argument(
             "--skip-author",
             action="store_true",
@@ -1789,7 +1880,12 @@ def _add_common_flags(p: argparse.ArgumentParser, *, with_loop: bool) -> None:
             help="Attach an existing agent session ID to start the review loop and send fixes back to it (implies --skip-author)",
         )
     else:
-        p.add_argument("--reviewer", default="codex", help="Reviewer agent[:model] (claude|codex|agy)")
+        p.add_argument(
+            "--reviewer",
+            default="codex",
+            help="Reviewer agent[:model] (claude|codex|agy)",
+        )
+        p.add_argument("--reviewer-effort", default=None, help="Optional reasoning effort for --reviewer")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1825,8 +1921,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("ledger", type=Path, help="Path to .orchestrator/runs/<run>.json")
     p_res.add_argument("--max-rounds", type=int, default=None, help="New max review/fix rounds (>=1)")
     p_res.add_argument("--author", default=None, help="Optional author agent[:model] override")
+    p_res.add_argument("--author-effort", default=None, help="Optional author reasoning effort override")
     p_res.add_argument("--reviewer", default=None, help="Optional reviewer agent[:model] override")
+    p_res.add_argument("--reviewer-effort", default=None, help="Optional reviewer reasoning effort override")
     p_res.add_argument("--fixer", default=None, help="Optional fixer agent[:model] override")
+    p_res.add_argument("--fixer-effort", default=None, help="Optional fixer reasoning effort override")
     p_res.add_argument("--timeout", type=int, default=600, help="Per-step timeout in seconds")
     p_res.add_argument("--dry-run", action="store_true", help="Print plan without executing agent CLIs")
 
@@ -1848,6 +1947,9 @@ def main(argv: list[str] | None = None) -> int:
                 author_override=args.author,
                 reviewer_override=args.reviewer,
                 fixer_override=args.fixer,
+                author_effort_override=args.author_effort,
+                reviewer_effort_override=args.reviewer_effort,
+                fixer_effort_override=args.fixer_effort,
                 timeout_s=args.timeout,
                 dry_run=args.dry_run,
             )
@@ -1871,7 +1973,7 @@ def main(argv: list[str] | None = None) -> int:
     extra_dirs_tuple = tuple(extra_dirs)
 
     try:
-        reviewer = AgentChoice.parse(args.reviewer)
+        reviewer = AgentChoice.parse(args.reviewer, effort=args.reviewer_effort)
         if args.command == "review":
             return run_review(
                 prompt=args.prompt,
@@ -1895,13 +1997,18 @@ def main(argv: list[str] | None = None) -> int:
 
         # When attaching to an existing session or skipping author, allow specifying only --fixer.
         if args.author is None and args.fixer is not None and skip_author:
-            author = AgentChoice.parse(args.fixer)
+            author = AgentChoice.parse(args.fixer, effort=args.fixer_effort or args.author_effort)
             fixer = author
         else:
-            author = AgentChoice.parse(args.author or "claude")
-            fixer = AgentChoice.parse(args.fixer) if args.fixer else author
+            author = AgentChoice.parse(args.author or "claude", effort=args.author_effort)
+            if args.fixer:
+                fixer = AgentChoice.parse(args.fixer, effort=args.fixer_effort)
+            elif args.fixer_effort is not None:
+                fixer = AgentChoice.parse(author.label(), effort=args.fixer_effort)
+            else:
+                fixer = author
 
-        if attached_session is not None and fixer != author:
+        if attached_session is not None and not fixer.same_session_target(author):
             raise ValueError(
                 "--session belongs to a single agent; match --author and --fixer (or omit one) "
                 "so fixes resume that session."
