@@ -419,6 +419,84 @@ def parse_turn(result: RunResult) -> dict[str, Any]:
     return {"status": status, "summary": summary, "questions": questions}
 
 
+_PROC_DIR = Path("/proc")
+
+
+def _parse_proc_stat(stat_path: Path) -> tuple[str, int] | None:
+    """Return (state, pgrp) from a Linux /proc/<pid>[/task/<tid>]/stat file."""
+    try:
+        stat = stat_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rparen = stat.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat[rparen + 1 :].split()
+    if len(fields) < 3:
+        return None
+    try:
+        return fields[0], int(fields[2])
+    except ValueError:
+        return None
+
+
+def _process_has_live_thread(pid_dir: Path) -> bool:
+    """Return True if any thread under /proc/<pid>/task is non-zombie (or task dir is unreadable)."""
+    task_dir = pid_dir / "task"
+    try:
+        task_entries = list(os.scandir(task_dir))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+    for task_entry in task_entries:
+        if not task_entry.name.isdigit():
+            continue
+        parsed = _parse_proc_stat(task_dir / task_entry.name / "stat")
+        if parsed is None:
+            continue
+        state, _ = parsed
+        if state not in ("Z", "X", "x"):
+            return True
+    return False
+
+
+def _process_group_alive(pgid: int) -> bool:
+    """Return True if any non-zombie process or thread still belongs to process group pgid."""
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+
+    proc_dir = _PROC_DIR
+    if not proc_dir.is_dir():
+        return True
+
+    try:
+        entries = list(os.scandir(proc_dir))
+    except OSError:
+        return True
+
+    readable_stat = False
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid_dir = proc_dir / entry.name
+        parsed = _parse_proc_stat(pid_dir / "stat")
+        if parsed is None:
+            continue
+        readable_stat = True
+        state, pgrp = parsed
+        if pgrp != pgid:
+            continue
+        if state not in ("Z", "X", "x") or _process_has_live_thread(pid_dir):
+            return True
+
+    # Fall back conservatively to the killpg(pgid, 0) result if /proc/<pid>/stat was unreadable.
+    return not readable_stat
+
+
 def terminate_process_group(proc: subprocess.Popen[str], grace_s: float = 0.5) -> None:
     """Terminate an entire process group, escalating to SIGKILL if any child survives SIGTERM."""
     pgid = proc.pid
@@ -430,9 +508,7 @@ def terminate_process_group(proc: subprocess.Popen[str], grace_s: float = 0.5) -
     deadline = time.monotonic() + grace_s
     while time.monotonic() < deadline:
         proc.poll()
-        try:
-            os.killpg(pgid, 0)
-        except (ProcessLookupError, PermissionError):
+        if not _process_group_alive(pgid):
             return
         time.sleep(0.05)
 
@@ -444,9 +520,7 @@ def terminate_process_group(proc: subprocess.Popen[str], grace_s: float = 0.5) -
     kill_deadline = time.monotonic() + 2.0
     while time.monotonic() < kill_deadline:
         proc.poll()
-        try:
-            os.killpg(pgid, 0)
-        except (ProcessLookupError, PermissionError):
+        if not _process_group_alive(pgid):
             return
         time.sleep(0.02)
 

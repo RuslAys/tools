@@ -18,7 +18,7 @@ Gather only what is missing (use defaults when the user does not specify):
 - **Mode**: `spec` (requires `--out`), `code` (requires prompt and/or `--spec`, optional `--verify`), `review` (one-shot), or `resume` (requires ledger path).
 - **Directories & context**: target `--dir` (default `.`), any `--add-dir` paths, and `--project "<summary>"` or `--project-file <path>` (`<dir>/.orchestrator/project.md` auto-loads if present).
 - **Agents per role**: `--author` (default `claude`), `--reviewer` (default `codex`), `--fixer` (defaults to `--author`), plus optional `--author-effort`, `--reviewer-effort`, `--fixer-effort`. Supports `claude`, `codex`, `agy` (`antigravity`), and optional `:model` (e.g. `--author claude:sonnet --author-effort high --reviewer codex:gpt-6.2-sol --reviewer-effort high`). Prefer distinct agents for author and reviewer.
-- **Limits & sessions**: `--max-rounds` (default `6`), `--timeout` (default `600`), and optional `--fresh-reviewer` (by default the reviewer reuses one session across rounds; pass `--fresh-reviewer` for a new session each round).
+- **Limits & sessions**: `--max-rounds` (default `6`), `--timeout` (default `600`), optional `--author-session <id>` (resume an existing session for the `spec`/`code` author without skipping it), `--session <id>` (skip author and send fixes to an existing session), and optional `--fresh-reviewer` / `--fresh-fixer` (by default both the reviewer and fixer reuse one session across rounds; pass `--fresh-reviewer` or `--fresh-fixer` for a new session each round).
 
 When paths or flags are uncertain, validate first with `--dry-run` (no tokens spent, no files written).
 
@@ -31,10 +31,10 @@ ORCH=orchestrator/orchestrator.py
 python3 "$ORCH" spec "<task>" --out specs/<name>.md \
   --dir <repo> --author claude --reviewer codex --max-rounds 6
 
-# Code + optional verify gate + review/fix loop
+# Code + optional verify gate + review/fix loop (optionally reusing a prior spec/author session)
 python3 "$ORCH" code "<task>" --spec specs/<name>.md \
   --dir <repo> --verify "<test cmd>" \
-  --author claude --reviewer codex --max-rounds 6
+  --author claude [--author-session <session-id>] --reviewer codex --max-rounds 6
 
 # Start review/fix loop directly on an already-started session (skips author; sends fixes back to --session)
 python3 "$ORCH" code "<task>" --dir <repo> \
@@ -45,7 +45,7 @@ python3 "$ORCH" code "<task>" --dir <repo> \
 python3 "$ORCH" review --dir <repo> --reviewer codex
 
 # Resume stopped run with new limit or swapped agent
-python3 "$ORCH" resume <ledger.json> [--max-rounds N] [--author A] [--author-effort E] [--reviewer R] [--reviewer-effort E] [--fixer F] [--fixer-effort E] [--fresh-reviewer | --no-fresh-reviewer]
+python3 "$ORCH" resume <ledger.json> [--max-rounds N] [--author A] [--author-effort E] [--reviewer R] [--reviewer-effort E] [--fixer F] [--fixer-effort E] [--fresh-reviewer | --no-fresh-reviewer] [--fresh-fixer | --no-fresh-fixer]
 ```
 
 ## 3. Manage Outcomes and Recovery

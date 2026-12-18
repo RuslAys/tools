@@ -7,7 +7,7 @@ Zero-dependency Python orchestrator for **spec writing**, **coding**, and **revi
 1. **Author** (`--author`) runs the task (`spec` or `code`) in write mode using [turn.schema.json](turn.schema.json). If it sets `status: "needs_human"`, the orchestrator prints its questions/actions in your terminal and sends your reply back to the agent (`--resume`) until it finishes.
 2. **Optional verify gate** (`--verify`, code mode only) runs tests/lint first; failures go straight to the fixer without spending reviewer tokens.
 3. **Reviewer** (`--reviewer`) runs in a **read-only session** with a shared JSON schema ([verdict.schema.json](verdict.schema.json)), reusing the same session across review iterations by default (pass `--fresh-reviewer` to start a new session each round).
-4. **Fixer** (`--fixer`, defaults to `--author`) applies blocking fixes (resuming the author's session when using the same agent, and also able to ask you terminal questions if needed) and loops up to `--max-rounds` (default `6`).
+4. **Fixer** (`--fixer`, defaults to `--author`) applies blocking fixes, reusing one session across fix iterations by default (inheriting the author's session when using the same agent/model; pass `--fresh-fixer` to start a new fixer session each round). It can also ask you terminal questions if needed and loops up to `--max-rounds` (default `6`).
 5. **Max-rounds & usage-limit handoffs**: if `--max-rounds` is exceeded, `--verify` fails on the final round, or any agent hits a usage/quota/rate limit, the orchestrator stops with short details and prints an exact `resume <ledger> ...` (or `review ...`) command to continue with a new round limit or another agent (`--author` / `--reviewer` / `--fixer`).
 6. Every step is persisted to `.orchestrator/runs/<timestamp>-<id>-<task>.json` in `--dir` while running (and kept if stopped so `resume` works); once a run is approved, the new ledger and any local checkpoint passed directly to `resume` are removed, and `.orchestrator/runs/` is deleted when empty.
 
@@ -50,6 +50,15 @@ python3 orchestrator.py code \
   --author codex \
   --reviewer claude \
   --max-rounds 6
+
+# Implement using an existing author session (e.g. reuse the spec writer's session for coding)
+python3 orchestrator.py code \
+  --dir ../billing-api \
+  --spec specs/oauth.md \
+  --author claude \
+  --author-session <claude-session-id> \
+  --reviewer codex \
+  --verify "pytest -q"
 
 # Start a review/fix loop on an already-started session (skip author, send fixes back to that session)
 python3 orchestrator.py spec "Add OAuth PKCE login" \

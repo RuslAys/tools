@@ -31,6 +31,7 @@ from adapters import (
 )
 
 CANONICAL_AGENTS = ("claude", "codex", "agy")
+_UNSET = object()
 
 VERDICT_SCHEMA = Path(__file__).resolve().parent / "verdict.schema.json"
 TURN_SCHEMA = Path(__file__).resolve().parent / "turn.schema.json"
@@ -838,12 +839,12 @@ def _run_interactive_step(
         res = runner(agent, role, current_prompt, cwd, **call_kwargs)
         current_private_input = None
         turn = _scrub_turn(parse_turn(res), private_replies, suppress_free_text=used_prior_private)
-        ledger.record(
-            _step_record(sub_step, res, {"turn": turn}, dry_run=dry_run),
-            flush=not dry_run,
-        )
         if res.session_id:
             current_resume = res.session_id
+        ledger.record(
+            _step_record(sub_step, res, {"turn": turn, "session_id": current_resume}, dry_run=dry_run),
+            flush=not dry_run,
+        )
 
         if turn["status"] == "done":
             if turn["summary"] and not dry_run and not used_prior_private:
@@ -969,6 +970,106 @@ def _run_review_step(
     return res, next_session
 
 
+def _run_fixer_step(
+    *,
+    step_name: str,
+    fixer: AgentChoice,
+    role: Role,
+    full_prompt: str,
+    resumed_prompt: str,
+    cwd: Path,
+    extra_dirs: tuple[Path, ...],
+    fixer_session: str | None,
+    fresh_fixer: bool,
+    allow_session_fallback: bool,
+    ledger: RunLedger,
+    decisions: list[str],
+    private_replies: list[str],
+    prior_private_session: bool,
+    timeout_s: int,
+    dry_run: bool,
+    runner: Callable[..., RunResult],
+    input_fn: Callable[[str], str] | None,
+) -> tuple[RunResult | None, str | None]:
+    """Run a fixer turn, reusing one session across rounds unless fresh_fixer is set."""
+    requested_session = None if fresh_fixer else fixer_session
+    prompt = resumed_prompt if requested_session else full_prompt
+    steps_before = len(ledger.data["steps"])
+    try:
+        res, next_sid = _run_interactive_step(
+            step_name=step_name,
+            agent=fixer,
+            role=role,
+            prompt=prompt,
+            cwd=cwd,
+            extra_dirs=extra_dirs,
+            ledger=ledger,
+            decisions=decisions,
+            private_replies=private_replies,
+            prior_private_session=prior_private_session,
+            resume_id=requested_session,
+            timeout_s=timeout_s,
+            dry_run=dry_run,
+            runner=runner,
+            input_fn=input_fn,
+        )
+    except RuntimeError as exc:
+        if (
+            not dry_run
+            and requested_session
+            and allow_session_fallback
+            and len(ledger.data["steps"]) == steps_before
+            and not isinstance(exc, (UsageLimitError, HumanInputRequired))
+            and (isinstance(exc, SessionNotFoundError) or is_session_not_found_error(str(exc)))
+        ):
+            _log(
+                f"[fixer:{fixer.label()}] Could not restore session {requested_session!r} "
+                "(session not found); running a fresh fix turn"
+            )
+            ledger.data["meta"]["initial_fixer_session_id"] = None
+            ledger.data["meta"]["fixer_session_reset"] = True
+            if ledger.data["meta"].get("initial_session_id") == requested_session:
+                ledger.data["meta"]["initial_session_id"] = None
+            ledger.record(
+                {
+                    "step": f"{step_name}-session-reset",
+                    "agent": fixer.label(),
+                    "session_id": None,
+                    "session_reset": True,
+                    "reason": "session not found",
+                },
+                flush=True,
+            )
+            res, next_sid = _run_interactive_step(
+                step_name=step_name,
+                agent=fixer,
+                role=role,
+                prompt=full_prompt,
+                cwd=cwd,
+                extra_dirs=extra_dirs,
+                ledger=ledger,
+                decisions=decisions,
+                private_replies=private_replies,
+                prior_private_session=False,
+                resume_id=None,
+                timeout_s=timeout_s,
+                dry_run=dry_run,
+                runner=runner,
+                input_fn=input_fn,
+            )
+        else:
+            raise
+
+    next_session = (
+        None
+        if fresh_fixer
+        else ((requested_session or next_sid) if dry_run else next_sid)
+    )
+    if next_session:
+        ledger.data["meta"]["fixer_session_reset"] = False
+    return res, next_session
+
+
 def run_spec(
     *,
     prompt: str,
@@ -987,8 +1088,13 @@ def run_spec(
     input_fn: Callable[[str], str] | None = None,
     skip_author: bool = False,
     fresh_reviewer: bool = False,
+    fresh_fixer: bool = False,
     initial_author_session: str | None = None,
+    initial_fixer_session: str | None | object = _UNSET,
     initial_reviewer_session: str | None = None,
+    strict_initial_session: bool = False,
+    strict_session_id: str | None = None,
+    initial_fixer_session_reset: bool = False,
     initial_pending_turn: dict[str, Any] | None = None,
     initial_pending_fixer_turn: dict[str, Any] | None = None,
     initial_pending_fixer_session: str | None = None,
@@ -1006,6 +1112,20 @@ def run_spec(
 
     user_decisions = list(initial_decisions or [])
     private_replies: list[str] = []
+    if fresh_fixer:
+        effective_initial_fixer_session: str | None = None
+    elif initial_fixer_session is _UNSET:
+        effective_initial_fixer_session = (
+            initial_author_session if skip_author and fixer.same_session_target(author) else None
+        )
+    else:
+        effective_initial_fixer_session = (
+            str(initial_fixer_session) if initial_fixer_session is not None else None
+        )
+
+    effective_strict_session_id = strict_session_id or (
+        effective_initial_fixer_session if strict_initial_session else None
+    )
 
     ledger = RunLedger(
         cwd,
@@ -1027,9 +1147,13 @@ def run_spec(
             "fixer_effort": fixer.effort,
             "max_rounds": max_rounds,
             "fresh_reviewer": fresh_reviewer,
+            "fresh_fixer": fresh_fixer,
             "resumed_review": skip_author,
             "initial_session_id": initial_author_session,
+            "initial_fixer_session_id": effective_initial_fixer_session,
             "initial_reviewer_session_id": None if fresh_reviewer else initial_reviewer_session,
+            "strict_session_id": effective_strict_session_id,
+            "fixer_session_reset": initial_fixer_session_reset,
             "approved_decisions": list(user_decisions),
             "has_private_replies": initial_has_private_replies,
             "pending_fixer_context": initial_pending_fixer_context,
@@ -1038,14 +1162,14 @@ def run_spec(
 
     current_step = "fix-resume" if initial_pending_fixer_turn is not None else ("review-1" if skip_author else "author")
     current_agent = fixer if initial_pending_fixer_turn is not None else (reviewer if skip_author else author)
-    # An attached external session has not seen the orchestrator's task/project context yet.
+    # An attached external session or resumed run has not seen current task/project context yet.
     needs_task_context = skip_author
+    fixer_session: str | None = effective_initial_fixer_session
     reviewer_session: str | None = None if fresh_reviewer else initial_reviewer_session
     # Refresh project context on the first review of any resumed run reusing a reviewer session.
     reviewer_needs_project_context = bool(reviewer_session)
     try:
         if skip_author:
-            author_session = initial_author_session
             if not dry_run and not resolved_out.exists():
                 raise FileNotFoundError(f"Spec file not found for resumed review: {resolved_out}")
             if initial_pending_fixer_turn is not None:
@@ -1078,10 +1202,10 @@ def run_spec(
                     input_fn=input_fn,
                 )
                 ledger.data["meta"]["pending_fixer_context"] = None
-                if fixer.same_session_target(author):
+                if not initial_pending_fixer_session:
                     needs_task_context = False
-                    if fix_session:
-                        author_session = fix_session
+                if not fresh_fixer and fix_session:
+                    fixer_session = fix_session
         else:
             author_prompt = (
                 f"{project_block}"
@@ -1110,6 +1234,10 @@ def run_spec(
                 runner=active_runner,
                 input_fn=input_fn,
             )
+            if not fresh_fixer and fixer.same_session_target(author) and author_session:
+                fixer_session = author_session
+                ledger.data["meta"]["initial_fixer_session_id"] = author_session
+                ledger.data["meta"]["fixer_session_reset"] = False
 
             if not dry_run and not resolved_out.exists():
                 raise RuntimeError(f"Author did not create expected spec file: {resolved_out}")
@@ -1183,37 +1311,45 @@ def run_spec(
 
             current_step = f"fix-{round_num}"
             current_agent = fixer
-            same_agent = fixer.same_session_target(author) and bool(author_session)
-            include_context = (not same_agent) or needs_task_context
-            fix_prompt = (
-                (project_block if include_context else "")
-                + f"Address every blocking review issue in `{resolved_out}`.\n"
-                + (f"\nOriginal request:\n{prompt}\n\n{decisions_block}" if include_context else "")
-                + f"\nBlocking review findings:\n{_format_feedback(verdict)}\n\n"
+            full_fix_prompt = (
+                f"{project_block}"
+                f"Address every blocking review issue in `{resolved_out}`.\n"
+                f"\nOriginal request:\n{prompt}\n\n{decisions_block}"
+                f"\nBlocking review findings:\n{_format_feedback(verdict)}\n\n"
                 "Update the spec file cleanly without adding unrelated scope."
             )
+            resumed_fix_prompt = (
+                full_fix_prompt
+                if needs_task_context
+                else (
+                    f"Address every blocking review issue in `{resolved_out}`.\n"
+                    f"\nBlocking review findings:\n{_format_feedback(verdict)}\n\n"
+                    "Update the spec file cleanly without adding unrelated scope."
+                )
+            )
             _log(f"[fixer:{fixer.label()}] Revising spec (round {round_num}/{max_rounds})")
-            _, fix_session = _run_interactive_step(
+            _, fixer_session = _run_fixer_step(
                 step_name=current_step,
-                agent=fixer,
+                fixer=fixer,
                 role="spec",
-                prompt=fix_prompt,
+                full_prompt=full_fix_prompt,
+                resumed_prompt=resumed_fix_prompt,
                 cwd=cwd,
                 extra_dirs=extra_dirs,
+                fixer_session=fixer_session,
+                fresh_fixer=fresh_fixer,
+                allow_session_fallback=fixer_session != effective_strict_session_id,
                 ledger=ledger,
                 decisions=user_decisions,
                 private_replies=private_replies,
                 prior_private_session=initial_has_private_replies,
-                resume_id=author_session if same_agent else None,
                 timeout_s=timeout_s,
                 dry_run=dry_run,
                 runner=active_runner,
                 input_fn=input_fn,
             )
-            if same_agent:
+            if fixer_session:
                 needs_task_context = False
-                if fix_session:
-                    author_session = fix_session
     except UsageLimitError as exc:
         suppress_err = initial_has_private_replies and not current_step.startswith("review-")
         safe_exc = _scrub_exception(exc, private_replies, suppress_free_text=suppress_err)
@@ -1277,8 +1413,13 @@ def run_code(
     input_fn: Callable[[str], str] | None = None,
     skip_author: bool = False,
     fresh_reviewer: bool = False,
+    fresh_fixer: bool = False,
     initial_author_session: str | None = None,
+    initial_fixer_session: str | None | object = _UNSET,
     initial_reviewer_session: str | None = None,
+    strict_initial_session: bool = False,
+    strict_session_id: str | None = None,
+    initial_fixer_session_reset: bool = False,
     initial_pending_turn: dict[str, Any] | None = None,
     initial_pending_fixer_turn: dict[str, Any] | None = None,
     initial_pending_fixer_session: str | None = None,
@@ -1350,6 +1491,20 @@ def run_code(
 
     user_decisions = list(initial_decisions or [])
     private_replies: list[str] = []
+    if fresh_fixer:
+        effective_initial_fixer_session: str | None = None
+    elif initial_fixer_session is _UNSET:
+        effective_initial_fixer_session = (
+            initial_author_session if skip_author and fixer.same_session_target(author) else None
+        )
+    else:
+        effective_initial_fixer_session = (
+            str(initial_fixer_session) if initial_fixer_session is not None else None
+        )
+
+    effective_strict_session_id = strict_session_id or (
+        effective_initial_fixer_session if strict_initial_session else None
+    )
 
     ledger = RunLedger(
         cwd,
@@ -1373,9 +1528,13 @@ def run_code(
             "fixer_effort": fixer.effort,
             "max_rounds": max_rounds,
             "fresh_reviewer": fresh_reviewer,
+            "fresh_fixer": fresh_fixer,
             "resumed_review": skip_author,
             "initial_session_id": initial_author_session,
+            "initial_fixer_session_id": effective_initial_fixer_session,
             "initial_reviewer_session_id": None if fresh_reviewer else initial_reviewer_session,
+            "strict_session_id": effective_strict_session_id,
+            "fixer_session_reset": initial_fixer_session_reset,
             "approved_decisions": list(user_decisions),
             "has_private_replies": initial_has_private_replies,
             "pending_fixer_context": initial_pending_fixer_context,
@@ -1386,14 +1545,14 @@ def run_code(
     current_agent: AgentChoice | None = (
         fixer if initial_pending_fixer_turn is not None else (reviewer if skip_author else author)
     )
-    # An attached external session has not seen the orchestrator's task/project context yet.
+    # An attached external session or resumed run has not seen current task/project context yet.
     needs_task_context = skip_author
+    fixer_session: str | None = effective_initial_fixer_session
     reviewer_session: str | None = None if fresh_reviewer else initial_reviewer_session
     # Refresh project context on the first review of any resumed run reusing a reviewer session.
     reviewer_needs_project_context = bool(reviewer_session)
     try:
         if skip_author:
-            author_session = initial_author_session
             if initial_pending_fixer_turn is not None:
                 _log(f"[fixer:{fixer.label()}] Resuming pending code fixes")
                 fixer_ctx_block = f"\n{initial_pending_fixer_context}\n" if initial_pending_fixer_context else ""
@@ -1424,10 +1583,10 @@ def run_code(
                     input_fn=input_fn,
                 )
                 ledger.data["meta"]["pending_fixer_context"] = None
-                if fixer.same_session_target(author):
+                if not initial_pending_fixer_session:
                     needs_task_context = False
-                    if fix_session:
-                        author_session = fix_session
+                if not fresh_fixer and fix_session:
+                    fixer_session = fix_session
         else:
             author_prompt = (
                 f"{project_block}"
@@ -1455,6 +1614,10 @@ def run_code(
                 runner=active_runner,
                 input_fn=input_fn,
             )
+            if not fresh_fixer and fixer.same_session_target(author) and author_session:
+                fixer_session = author_session
+                ledger.data["meta"]["initial_fixer_session_id"] = author_session
+                ledger.data["meta"]["fixer_session_reset"] = False
 
         for round_num in range(1, max_rounds + 1):
             decisions_block = _format_decisions_block(user_decisions)
@@ -1480,36 +1643,43 @@ def run_code(
                         return 1
                     current_step = f"fix-verify-{round_num}"
                     current_agent = fixer
-                    same_agent = fixer.same_session_target(author) and bool(author_session)
-                    include_context = (not same_agent) or needs_task_context
-                    fix_prompt = (
-                        (project_block if include_context else "")
-                        + f"Verification command `{verify_cmd}` failed. Fix the root cause.\n"
-                        + (f"\nTask:\n{task_desc}\n\n{decisions_block}" if include_context else "")
-                        + f"\nCommand output:\n```\n{output}\n```"
+                    full_fix_prompt = (
+                        f"{project_block}"
+                        f"Verification command `{verify_cmd}` failed. Fix the root cause.\n"
+                        f"\nTask:\n{task_desc}\n\n{decisions_block}"
+                        f"\nCommand output:\n```\n{output}\n```"
+                    )
+                    resumed_fix_prompt = (
+                        full_fix_prompt
+                        if needs_task_context
+                        else (
+                            f"Verification command `{verify_cmd}` failed. Fix the root cause.\n"
+                            f"\nCommand output:\n```\n{output}\n```"
+                        )
                     )
                     _log(f"[fixer:{fixer.label()}] Fixing verify failure (round {round_num}/{max_rounds})")
-                    _, fix_session = _run_interactive_step(
+                    _, fixer_session = _run_fixer_step(
                         step_name=current_step,
-                        agent=fixer,
+                        fixer=fixer,
                         role="code",
-                        prompt=fix_prompt,
+                        full_prompt=full_fix_prompt,
+                        resumed_prompt=resumed_fix_prompt,
                         cwd=cwd,
                         extra_dirs=extra_dirs,
+                        fixer_session=fixer_session,
+                        fresh_fixer=fresh_fixer,
+                        allow_session_fallback=fixer_session != effective_strict_session_id,
                         ledger=ledger,
                         decisions=user_decisions,
                         private_replies=private_replies,
                         prior_private_session=initial_has_private_replies,
-                        resume_id=author_session if same_agent else None,
                         timeout_s=timeout_s,
                         dry_run=dry_run,
                         runner=active_runner,
                         input_fn=input_fn,
                     )
-                    if same_agent:
+                    if fixer_session:
                         needs_task_context = False
-                        if fix_session:
-                            author_session = fix_session
                     continue
 
             current_step = f"review-{round_num}"
@@ -1591,37 +1761,45 @@ def run_code(
 
             current_step = f"fix-{round_num}"
             current_agent = fixer
-            same_agent = fixer.same_session_target(author) and bool(author_session)
-            include_context = (not same_agent) or needs_task_context
-            fix_prompt = (
-                (project_block if include_context else "")
-                + "Fix every blocking code-review issue below.\n"
-                + (f"\nTask:\n{task_desc}\n\n{decisions_block}" if include_context else "")
-                + f"\nBlocking review findings:\n{_format_feedback(verdict)}\n\n"
+            full_fix_prompt = (
+                f"{project_block}"
+                "Fix every blocking code-review issue below.\n"
+                f"\nTask:\n{task_desc}\n\n{decisions_block}"
+                f"\nBlocking review findings:\n{_format_feedback(verdict)}\n\n"
                 "Keep changes minimal and re-verify affected behavior."
             )
+            resumed_fix_prompt = (
+                full_fix_prompt
+                if needs_task_context
+                else (
+                    "Fix every blocking code-review issue below.\n"
+                    f"\nBlocking review findings:\n{_format_feedback(verdict)}\n\n"
+                    "Keep changes minimal and re-verify affected behavior."
+                )
+            )
             _log(f"[fixer:{fixer.label()}] Applying fixes (round {round_num}/{max_rounds})")
-            _, fix_session = _run_interactive_step(
+            _, fixer_session = _run_fixer_step(
                 step_name=current_step,
-                agent=fixer,
+                fixer=fixer,
                 role="code",
-                prompt=fix_prompt,
+                full_prompt=full_fix_prompt,
+                resumed_prompt=resumed_fix_prompt,
                 cwd=cwd,
                 extra_dirs=extra_dirs,
+                fixer_session=fixer_session,
+                fresh_fixer=fresh_fixer,
+                allow_session_fallback=fixer_session != effective_strict_session_id,
                 ledger=ledger,
                 decisions=user_decisions,
                 private_replies=private_replies,
                 prior_private_session=initial_has_private_replies,
-                resume_id=author_session if same_agent else None,
                 timeout_s=timeout_s,
                 dry_run=dry_run,
                 runner=active_runner,
                 input_fn=input_fn,
             )
-            if same_agent:
+            if fixer_session:
                 needs_task_context = False
-                if fix_session:
-                    author_session = fix_session
     except UsageLimitError as exc:
         suppress_err = initial_has_private_replies and not current_step.startswith(("review-", "verify-"))
         safe_exc = _scrub_exception(exc, private_replies, suppress_free_text=suppress_err)
@@ -1772,6 +1950,7 @@ def run_resume(
     reviewer_effort_override: str | None = None,
     fixer_effort_override: str | None = None,
     fresh_reviewer_override: bool | None = None,
+    fresh_fixer_override: bool | None = None,
     timeout_s: int = 600,
     dry_run: bool = False,
     runner: Callable[..., RunResult] | None = None,
@@ -1826,6 +2005,11 @@ def run_resume(
         if fresh_reviewer_override is None
         else fresh_reviewer_override
     )
+    fresh_fixer = (
+        bool(meta.get("fresh_fixer", False))
+        if fresh_fixer_override is None
+        else fresh_fixer_override
+    )
 
     steps = data.get("steps", [])
     author_completed = bool(meta.get("resumed_review")) or any(
@@ -1836,7 +2020,7 @@ def run_resume(
         for s in steps
     )
 
-    # Recover the latest author/fixer session_id and reviewer session_id separately,
+    # Recover the latest author, fixer, and reviewer session IDs separately,
     # any pending needs_human turn on author or fixer, the findings that triggered
     # a pending fixer, and whether any prior session received private user input.
     last_author_session = (
@@ -1844,6 +2028,22 @@ def run_resume(
         if meta.get("initial_session_id") and author.same_session_target(meta["author"])
         else None
     )
+    fixer_was_reset = bool(meta.get("fixer_session_reset")) and fixer.same_session_target(meta["fixer"])
+    if fixer.same_session_target(meta["fixer"]):
+        if meta.get("initial_fixer_session_id"):
+            last_fixer_session: str | None = str(meta["initial_fixer_session_id"])
+        elif (
+            not fixer_was_reset
+            and meta.get("initial_session_id")
+            and fixer.same_session_target(meta["author"])
+        ):
+            last_fixer_session = str(meta["initial_session_id"])
+        else:
+            last_fixer_session = None
+    elif meta.get("initial_session_id") and fixer.same_session_target(meta["author"]):
+        last_fixer_session = str(meta["initial_session_id"])
+    else:
+        last_fixer_session = None
     last_reviewer_session = (
         str(meta["initial_reviewer_session_id"])
         if meta.get("initial_reviewer_session_id") and reviewer.same_session_target(meta["reviewer"])
@@ -1864,13 +2064,31 @@ def run_resume(
         step_sid = str(step["session_id"]) if step.get("session_id") else None
         if step.get("reply_received") and not step.get("decision_shared"):
             has_private_replies = True
-        if not step_name.startswith("review-") and author.same_session_target(step_agent) and step_sid:
-            last_author_session = step_sid
-        if step_name.startswith("review-") and reviewer.same_session_target(step_agent):
-            if step_sid:
-                last_reviewer_session = step_sid
-            elif step.get("session_reset"):
-                last_reviewer_session = None
+        if step_name.startswith("review-"):
+            if reviewer.same_session_target(step_agent):
+                if step_sid:
+                    last_reviewer_session = step_sid
+                elif step.get("session_reset"):
+                    last_reviewer_session = None
+        elif step_name.startswith("fix"):
+            if fixer.same_session_target(step_agent):
+                if step_sid:
+                    last_fixer_session = step_sid
+                    fixer_was_reset = False
+                elif step.get("session_reset"):
+                    last_fixer_session = None
+                    fixer_was_reset = True
+            if author.same_session_target(step_agent):
+                if step_sid:
+                    last_author_session = step_sid
+                elif step.get("session_reset"):
+                    last_author_session = None
+        else:
+            if author.same_session_target(step_agent) and step_sid:
+                last_author_session = step_sid
+            if fixer.same_session_target(step_agent) and step_sid:
+                last_fixer_session = step_sid
+                fixer_was_reset = False
 
         if step_name.startswith("review-") and isinstance(step.get("verdict"), dict):
             verdict_obj = step["verdict"]
@@ -1914,6 +2132,23 @@ def run_resume(
     project_file = Path(meta["project_file"]) if meta.get("project_file") else None
     project_text = meta.get("project_text")
     resumed_reviewer_session = None if fresh_reviewer else last_reviewer_session
+    resumed_fixer_session = None if fresh_fixer else last_fixer_session
+    if "strict_session_id" in meta:
+        resumed_strict_session_id: str | None = (
+            str(meta["strict_session_id"]) if meta.get("strict_session_id") else None
+        )
+    elif "strict_initial_session" in meta:
+        resumed_strict_session_id = (
+            str(meta.get("initial_fixer_session_id") or meta.get("initial_session_id") or "")
+            if meta.get("strict_initial_session")
+            else None
+        ) or None
+    elif meta.get("resumed_review") and meta.get("initial_session_id"):
+        # Legacy checkpoint created before strict_session_id existed: preserve strict failure on missing attachment.
+        resumed_strict_session_id = str(meta["initial_session_id"])
+    else:
+        resumed_strict_session_id = None
+    resumed_fixer_session_reset = fixer_was_reset and resumed_fixer_session is None
 
     if task == "spec":
         if not meta.get("prompt") or not meta.get("out"):
@@ -1935,8 +2170,12 @@ def run_resume(
             input_fn=input_fn,
             skip_author=author_completed,
             fresh_reviewer=fresh_reviewer,
+            fresh_fixer=fresh_fixer,
             initial_author_session=last_author_session,
+            initial_fixer_session=resumed_fixer_session,
             initial_reviewer_session=resumed_reviewer_session,
+            strict_session_id=resumed_strict_session_id,
+            initial_fixer_session_reset=resumed_fixer_session_reset,
             initial_pending_turn=pending_author_turn,
             initial_pending_fixer_turn=pending_fixer_turn,
             initial_pending_fixer_session=pending_fixer_session,
@@ -1970,8 +2209,12 @@ def run_resume(
         input_fn=input_fn,
         skip_author=author_completed,
         fresh_reviewer=fresh_reviewer,
+        fresh_fixer=fresh_fixer,
         initial_author_session=last_author_session,
+        initial_fixer_session=resumed_fixer_session,
         initial_reviewer_session=resumed_reviewer_session,
+        strict_session_id=resumed_strict_session_id,
+        initial_fixer_session_reset=resumed_fixer_session_reset,
         initial_pending_turn=pending_author_turn,
         initial_pending_fixer_turn=pending_fixer_turn,
         initial_pending_fixer_session=pending_fixer_session,
@@ -2048,9 +2291,19 @@ def _add_common_flags(p: argparse.ArgumentParser, *, with_loop: bool) -> None:
             help="Attach an existing agent session ID to start the review loop and send fixes back to it (implies --skip-author)",
         )
         p.add_argument(
+            "--author-session",
+            default=None,
+            help="Resume an existing agent session ID for the initial author step without skipping author",
+        )
+        p.add_argument(
             "--fresh-reviewer",
             action="store_true",
             help="Start a new reviewer session on each review round instead of reusing the same session",
+        )
+        p.add_argument(
+            "--fresh-fixer",
+            action="store_true",
+            help="Start a new fixer session on each fix round instead of reusing the same session",
         )
     else:
         p.add_argument(
@@ -2105,6 +2358,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Use a fresh reviewer session per round (or --no-fresh-reviewer to reuse; defaults to ledger setting)",
     )
+    p_res.add_argument(
+        "--fresh-fixer",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use a fresh fixer session per round (or --no-fresh-fixer to reuse; defaults to ledger setting)",
+    )
     p_res.add_argument("--timeout", type=int, default=600, help="Per-step timeout in seconds")
     p_res.add_argument("--dry-run", action="store_true", help="Print plan without executing agent CLIs")
 
@@ -2130,6 +2389,7 @@ def main(argv: list[str] | None = None) -> int:
                 reviewer_effort_override=args.reviewer_effort,
                 fixer_effort_override=args.fixer_effort,
                 fresh_reviewer_override=args.fresh_reviewer,
+                fresh_fixer_override=args.fresh_fixer,
                 timeout_s=args.timeout,
                 dry_run=args.dry_run,
             )
@@ -2173,7 +2433,20 @@ def main(argv: list[str] | None = None) -> int:
             attached_session = args.session.strip()
             if not attached_session:
                 raise ValueError("--session must be a non-empty session ID")
+        author_session_arg: str | None = None
+        if args.author_session is not None:
+            author_session_arg = args.author_session.strip()
+            if not author_session_arg:
+                raise ValueError("--author-session must be a non-empty session ID")
+        if attached_session is not None and author_session_arg is not None:
+            raise ValueError("--author-session cannot be combined with --session.")
+        if args.skip_author and author_session_arg is not None:
+            raise ValueError(
+                "--author-session cannot be combined with --skip-author; use --session to skip "
+                "author and send fixes to an existing session."
+            )
         skip_author = bool(args.skip_author or attached_session is not None)
+        initial_author_session = attached_session or author_session_arg
 
         # When attaching to an existing session or skipping author, allow specifying only --fixer.
         if args.author is None and args.fixer is not None and skip_author:
@@ -2193,6 +2466,8 @@ def main(argv: list[str] | None = None) -> int:
                 "--session belongs to a single agent; match --author and --fixer (or omit one) "
                 "so fixes resume that session."
             )
+        if attached_session is not None and args.fresh_fixer:
+            raise ValueError("--fresh-fixer cannot be combined with --session.")
 
         if args.command == "spec":
             return run_spec(
@@ -2210,7 +2485,9 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 skip_author=skip_author,
                 fresh_reviewer=args.fresh_reviewer,
-                initial_author_session=attached_session,
+                fresh_fixer=args.fresh_fixer,
+                initial_author_session=initial_author_session,
+                strict_session_id=attached_session,
             )
         if args.command == "code":
             return run_code(
@@ -2230,7 +2507,9 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 skip_author=skip_author,
                 fresh_reviewer=args.fresh_reviewer,
-                initial_author_session=attached_session,
+                fresh_fixer=args.fresh_fixer,
+                initial_author_session=initial_author_session,
+                strict_session_id=attached_session,
             )
     except UsageLimitError:
         return 2

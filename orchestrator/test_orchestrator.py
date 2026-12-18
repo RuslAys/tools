@@ -349,6 +349,53 @@ class AdapterTests(unittest.TestCase):
         ):
             self.assertFalse(adapters.is_session_not_found_error(normal), normal)
 
+    def test_process_group_alive_ignores_zombies_and_handles_comm_parentheses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_proc = Path(tmp)
+            # Zombie process whose comm contains spaces and parentheses in pgid 4242
+            (fake_proc / "4242").mkdir()
+            (fake_proc / "4242" / "stat").write_text("4242 (my (app) v1) Z 1 4242 4242 0\n", encoding="utf-8")
+            # Unrelated live process in another pgid
+            (fake_proc / "9999").mkdir()
+            (fake_proc / "9999" / "stat").write_text("9999 (python3) S 1 9999 9999 0\n", encoding="utf-8")
+
+            with mock.patch("adapters.os.killpg", return_value=None):
+                with mock.patch("adapters._PROC_DIR", fake_proc):
+                    self.assertFalse(adapters._process_group_alive(4242))
+
+                # Leader thread is zombie (Z), but a sibling worker thread under task/ is still alive (S)
+                (fake_proc / "4242" / "task" / "4242").mkdir(parents=True)
+                (fake_proc / "4242" / "task" / "4242" / "stat").write_text(
+                    "4242 (my (app) v1) Z 1 4242 4242 0\n", encoding="utf-8"
+                )
+                (fake_proc / "4242" / "task" / "4245").mkdir(parents=True)
+                (fake_proc / "4242" / "task" / "4245" / "stat").write_text(
+                    "4245 (worker) S 1 4242 4242 0\n", encoding="utf-8"
+                )
+                with mock.patch("adapters._PROC_DIR", fake_proc):
+                    self.assertTrue(adapters._process_group_alive(4242))
+
+                # Once worker thread also exits (Z), group is no longer alive
+                (fake_proc / "4242" / "task" / "4245" / "stat").write_text(
+                    "4245 (worker) Z 1 4242 4242 0\n", encoding="utf-8"
+                )
+                with mock.patch("adapters._PROC_DIR", fake_proc):
+                    self.assertFalse(adapters._process_group_alive(4242))
+
+                # Add a live child in pgid 4242 -> must report alive
+                (fake_proc / "4243").mkdir()
+                (fake_proc / "4243" / "stat").write_text("4243 (sleep) S 1 4242 4242 0\n", encoding="utf-8")
+                with mock.patch("adapters._PROC_DIR", fake_proc):
+                    self.assertTrue(adapters._process_group_alive(4242))
+
+                # Non-existent /proc falls back to killpg(pgid, 0) result (True)
+                with mock.patch("adapters._PROC_DIR", fake_proc / "missing"):
+                    self.assertTrue(adapters._process_group_alive(4242))
+
+            # ProcessLookupError from killpg always returns False
+            with mock.patch("adapters.os.killpg", side_effect=ProcessLookupError):
+                self.assertFalse(adapters._process_group_alive(4242))
+
 
 class OrchestratorLoopTests(unittest.TestCase):
     def test_spec_loop_resumes_same_fixer_and_approves_round_2(self) -> None:
@@ -4019,6 +4066,1085 @@ class OrchestratorLoopTests(unittest.TestCase):
             self.assertIn("CODE_REQ_A", run2_reviews[0]["prompt"])
             self.assertIn(str(ext_spec), run2_reviews[0]["prompt"])
             self.assertIn("Re-read the specification", run2_reviews[0]["prompt"])
+
+    def test_fixer_session_reuse_default_and_fresh_fixer_flag(self) -> None:
+        reject = {
+            "approved": False,
+            "summary": "Fix edge case",
+            "blocking": [{"location": "a.py:1", "issue": "Zero unhandled", "suggested_fix": "Handle 0"}],
+            "non_blocking": [],
+        }
+        approve = {"approved": True, "summary": "Good", "blocking": [], "non_blocking": []}
+
+        # 1. --skip-author code loop reuses one fixer session across multiple rounds (verify-fix + review-fix)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+            flag_file = repo / "ok.flag"
+            calls: list[dict] = []
+
+            def skip_author_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                calls.append({"agent": agent.label(), "role": role, "prompt": prompt, "resume_id": resume_id})
+                if role == "code":
+                    fix_n = sum(1 for c in calls if c["role"] == "code")
+                    if fix_n == 1:
+                        flag_file.write_text("ok", encoding="utf-8")
+                    (repo / "a.py").write_text(f"v = {fix_n + 2}\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-1")
+                rev_n = sum(1 for c in calls if c["role"] == "review")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured=reject if rev_n < 3 else approve,
+                    session_id="rev-1",
+                )
+
+            rc = orchestrator.run_code(
+                prompt="Fix existing changes",
+                spec_path=None,
+                verify_cmd="test -f ok.flag",
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=repo,
+                project_text="SKIP_AUTHOR_CTX",
+                max_rounds=5,
+                skip_author=True,
+                runner=skip_author_runner,
+            )
+            self.assertEqual(rc, 0)
+            fix_calls = [c for c in calls if c["role"] == "code"]
+            # fix-verify-1 creates fix-1; fix-2 and fix-3 reuse fix-1 without repeating full project context
+            self.assertEqual([c["resume_id"] for c in fix_calls], [None, "fix-1", "fix-1"])
+            self.assertIn("SKIP_AUTHOR_CTX", fix_calls[0]["prompt"])
+            self.assertNotIn("SKIP_AUTHOR_CTX", fix_calls[1]["prompt"])
+            self.assertNotIn("SKIP_AUTHOR_CTX", fix_calls[2]["prompt"])
+
+        # 2. Cross-agent fixer does NOT reuse author's session on fix-1, DOES reuse its own session on fix-2
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            spec_calls: list[dict] = []
+
+            def cross_agent_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                spec_calls.append({"agent": agent.name, "role": role, "prompt": prompt, "resume_id": resume_id})
+                if role == "spec":
+                    (cwd / "spec.md").write_text("# spec\n", encoding="utf-8")
+                    sid = "auth-claude" if agent.name == "claude" else "fix-codex"
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id=sid)
+                rev_n = sum(1 for c in spec_calls if c["role"] == "review")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured=reject if rev_n < 3 else approve,
+                    session_id="rev-agy",
+                )
+
+            rc = orchestrator.run_spec(
+                prompt="Write spec",
+                out_path=Path("spec.md"),
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("agy"),
+                fixer=adapters.AgentChoice("codex"),
+                cwd=cwd,
+                project_text="CROSS_AGENT_CTX",
+                max_rounds=4,
+                runner=cross_agent_runner,
+            )
+            self.assertEqual(rc, 0)
+            codex_fixes = [c for c in spec_calls if c["agent"] == "codex"]
+            self.assertEqual([c["resume_id"] for c in codex_fixes], [None, "fix-codex"])
+            self.assertIn("CROSS_AGENT_CTX", codex_fixes[0]["prompt"])
+            self.assertNotIn("CROSS_AGENT_CTX", codex_fixes[1]["prompt"])
+
+        # 3. --fresh-fixer via CLI forces a fresh fixer session + full context every round in code and spec,
+        #    and rejects combining --fresh-fixer with --session.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+
+            self.assertEqual(
+                orchestrator.main(
+                    ["code", "Fix", "--dir", str(repo), "--session", "ext-1", "--fresh-fixer"]
+                ),
+                2,
+            )
+
+            fresh_code_calls: list[dict] = []
+
+            def fresh_code_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                fresh_code_calls.append({"role": role, "prompt": prompt, "resume_id": resume_id})
+                if role == "code":
+                    (repo / "a.py").write_text(f"v = {len(fresh_code_calls)}\n", encoding="utf-8")
+                    return adapters.RunResult(
+                        agent.label(), [], 0, 0.1, "", structured=DONE, session_id=f"c-{len(fresh_code_calls)}"
+                    )
+                rev_n = sum(1 for c in fresh_code_calls if c["role"] == "review")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured=reject if rev_n < 3 else approve,
+                    session_id="rev-1",
+                )
+
+            with mock.patch("orchestrator.run_agent", side_effect=fresh_code_runner):
+                rc_code = orchestrator.main(
+                    [
+                        "code",
+                        "Update v",
+                        "--dir",
+                        str(repo),
+                        "--project",
+                        "FRESH_FIX_CTX",
+                        "--fresh-fixer",
+                        "--max-rounds",
+                        "4",
+                    ]
+                )
+            self.assertEqual(rc_code, 0)
+            code_writes = [c for c in fresh_code_calls if c["role"] == "code"]
+            # author + fix-1 + fix-2 all start with resume_id=None and full project context
+            self.assertEqual([c["resume_id"] for c in code_writes], [None, None, None])
+            self.assertIn("FRESH_FIX_CTX", code_writes[1]["prompt"])
+            self.assertIn("FRESH_FIX_CTX", code_writes[2]["prompt"])
+
+            fresh_spec_calls: list[dict] = []
+
+            def fresh_spec_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                fresh_spec_calls.append({"role": role, "prompt": prompt, "resume_id": resume_id})
+                if role == "spec":
+                    (repo / "spec.md").write_text("# Spec\n", encoding="utf-8")
+                    return adapters.RunResult(
+                        agent.label(), [], 0, 0.1, "", structured=DONE, session_id=f"s-{len(fresh_spec_calls)}"
+                    )
+                rev_n = sum(1 for c in fresh_spec_calls if c["role"] == "review")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured=reject if rev_n < 3 else approve,
+                    session_id="rev-s",
+                )
+
+            with mock.patch("orchestrator.run_agent", side_effect=fresh_spec_runner):
+                rc_spec = orchestrator.main(
+                    [
+                        "spec",
+                        "Draft spec",
+                        "--out",
+                        "spec.md",
+                        "--dir",
+                        str(repo),
+                        "--project",
+                        "FRESH_SPEC_FIX_CTX",
+                        "--fresh-fixer",
+                        "--max-rounds",
+                        "4",
+                    ]
+                )
+            self.assertEqual(rc_spec, 0)
+            spec_writes = [c for c in fresh_spec_calls if c["role"] == "spec"]
+            self.assertEqual([c["resume_id"] for c in spec_writes], [None, None, None])
+            self.assertIn("FRESH_SPEC_FIX_CTX", spec_writes[1]["prompt"])
+            self.assertIn("FRESH_SPEC_FIX_CTX", spec_writes[2]["prompt"])
+
+        # 4. resume preserves fixer session (cross-agent and effort changes), drops on agent/model switch,
+        #    inherits fresh_fixer from ledger, and respects --fresh-fixer / --no-fresh-fixer.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+
+            def stop_after_fix1(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    (repo / "a.py").write_text("v = 3\n", encoding="utf-8")
+                    sid = "auth-claude" if agent.name == "claude" else "fix-agy-9"
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id=sid)
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-9")
+
+            rc1 = orchestrator.run_code(
+                prompt="Update v",
+                spec_path=None,
+                verify_cmd=None,
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("agy", "gemini-4-neon", "high"),
+                cwd=repo,
+                max_rounds=2,
+                runner=stop_after_fix1,
+            )
+            self.assertEqual(rc1, 1)
+            orig_ledger = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            saved_text = orig_ledger.read_text(encoding="utf-8")
+
+            def make_capture_runner(seen_fixes: list[tuple[str, str | None, str | None]]):
+                rev_n = 0
+
+                def _runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                    nonlocal rev_n
+                    if role == "code":
+                        seen_fixes.append((agent.label(), agent.effort, resume_id))
+                        return adapters.RunResult(
+                            agent.label(), [], 0, 0.1, "", structured=DONE, session_id=resume_id or "fix-new"
+                        )
+                    rev_n += 1
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured=reject if rev_n == 1 else approve,
+                        session_id="rev-9",
+                    )
+
+                return _runner
+
+            # 4a. Same cross-agent fixer + model (with effort override) resumes fix-agy-9
+            seen_a: list[tuple[str, str | None, str | None]] = []
+            copy_a = repo / "copy-a.json"
+            copy_a.write_text(saved_text, encoding="utf-8")
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=copy_a,
+                    max_rounds=2,
+                    fixer_effort_override="medium",
+                    runner=make_capture_runner(seen_a),
+                ),
+                0,
+            )
+            self.assertEqual(seen_a, [("agy:gemini-4-neon", "medium", "fix-agy-9")])
+
+            # 4b. Switching fixer model drops fix-agy-9
+            seen_b: list[tuple[str, str | None, str | None]] = []
+            copy_b = repo / "copy-b.json"
+            copy_b.write_text(saved_text, encoding="utf-8")
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=copy_b,
+                    max_rounds=2,
+                    fixer_override="agy:other-model",
+                    runner=make_capture_runner(seen_b),
+                ),
+                0,
+            )
+            self.assertEqual(seen_b, [("agy:other-model", "high", None)])
+
+            # 4c. CLI `resume --fresh-fixer` overrides reused-session ledger to fresh
+            seen_c: list[tuple[str, str | None, str | None]] = []
+            copy_c = repo / "copy-c.json"
+            copy_c.write_text(saved_text, encoding="utf-8")
+            with mock.patch("orchestrator.run_agent", side_effect=make_capture_runner(seen_c)):
+                self.assertEqual(
+                    orchestrator.main(["resume", str(copy_c), "--max-rounds", "2", "--fresh-fixer"]),
+                    0,
+                )
+            self.assertEqual(seen_c, [("agy:gemini-4-neon", "high", None)])
+
+            # 4d. Ledger recorded with fresh_fixer=True stays fresh on resume,
+            #     unless overridden with --no-fresh-fixer
+            fresh_data = json.loads(saved_text)
+            fresh_data["meta"]["fresh_fixer"] = True
+            copy_d = repo / "copy-d.json"
+            copy_d.write_text(json.dumps(fresh_data), encoding="utf-8")
+            seen_d: list[tuple[str, str | None, str | None]] = []
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=copy_d, max_rounds=2, runner=make_capture_runner(seen_d)
+                ),
+                0,
+            )
+            self.assertEqual(seen_d, [("agy:gemini-4-neon", "high", None)])
+
+            seen_e: list[tuple[str, str | None, str | None]] = []
+            with mock.patch("orchestrator.run_agent", side_effect=make_capture_runner(seen_e)):
+                self.assertEqual(
+                    orchestrator.main(["resume", str(copy_d), "--max-rounds", "2", "--no-fresh-fixer"]),
+                    0,
+                )
+            self.assertEqual(seen_e, [("agy:gemini-4-neon", "high", "fix-agy-9")])
+
+    def test_missing_fixer_session_falls_back_on_resume_but_fails_loudly_for_explicit_session(self) -> None:
+        reject = {
+            "approved": False,
+            "summary": "Fix bug",
+            "blocking": [{"location": "a.py:1", "issue": "bug", "suggested_fix": "fix"}],
+            "non_blocking": [],
+        }
+        approve = {"approved": True, "summary": "Good", "blocking": [], "non_blocking": []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+
+            # 1. Explicit CLI --session <missing> must fail loudly (no silent fallback)
+            def missing_explicit(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-1")
+                raise adapters.SessionNotFoundError(agent.label(), role, str(resume_id), "no rollout found")
+
+            with mock.patch("orchestrator.run_agent", side_effect=missing_explicit):
+                rc_explicit = orchestrator.main(
+                    ["code", "Fix", "--dir", str(repo), "--session", "bad-ext-id", "--max-rounds", "2"]
+                )
+            self.assertEqual(rc_explicit, 2)
+
+            # 2. Resumed ledger whose fixer session vanished falls back to fresh fix with full context,
+            #    records session_reset, and adopts the new session for subsequent rounds.
+            for p in (repo / ".orchestrator" / "runs").glob("*.json"):
+                p.unlink()
+
+            def init_runner(agent, role, prompt, run_cwd, **kw):
+                if role == "code":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-gone")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-1")
+
+            rc1 = orchestrator.run_code(
+                prompt="KEEP_FIX_TASK",
+                spec_path=None,
+                verify_cmd=None,
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=repo,
+                project_text="KEEP_FIX_PROJ",
+                max_rounds=2,
+                skip_author=True,
+                runner=init_runner,
+            )
+            self.assertEqual(rc1, 1)
+            ledger = next((repo / ".orchestrator" / "runs").glob("*.json"))
+
+            fix_attempts: list[dict] = []
+            rev_count = 0
+
+            def resume_with_missing_fix(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                nonlocal rev_count
+                if role == "review":
+                    rev_count += 1
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured=reject if rev_count < 3 else approve,
+                        session_id="rev-1",
+                    )
+                fix_attempts.append({"resume_id": resume_id, "prompt": prompt})
+                if resume_id == "fix-gone":
+                    raise adapters.SessionNotFoundError(agent.label(), role, resume_id, "session expired")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-fresh")
+
+            rc2 = orchestrator.run_resume(ledger_path=ledger, max_rounds=3, runner=resume_with_missing_fix)
+            self.assertEqual(rc2, 0)
+            self.assertEqual([a["resume_id"] for a in fix_attempts], ["fix-gone", None, "fix-fresh"])
+            self.assertIn("KEEP_FIX_TASK", fix_attempts[1]["prompt"])
+            self.assertIn("KEEP_FIX_PROJ", fix_attempts[1]["prompt"])
+            self.assertNotIn("KEEP_FIX_PROJ", fix_attempts[2]["prompt"])
+
+            # 3. Shared author/fixer session: if author's session is missing on fix-1 and the fresh
+            #    fallback fails (e.g. UsageLimitError) before returning a new session ID, subsequent
+            #    resumes (in both code and spec) must start fresh instead of resurrecting auth-gone.
+            for p in (repo / ".orchestrator" / "runs").glob("*.json"):
+                p.unlink()
+
+            def shared_code_fail_after_reset(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-s")
+                if resume_id is None and (repo / "a.py").read_text(encoding="utf-8") == "v = 2\n":
+                    (repo / "a.py").write_text("v = 3\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-gone")
+                if resume_id == "auth-gone":
+                    raise adapters.SessionNotFoundError(agent.label(), role, resume_id, "no rollout found")
+                raise adapters.UsageLimitError(agent.label(), role, "usage limit reached")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                orchestrator.run_code(
+                    prompt="SHARED_CODE_TASK",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    project_text="SHARED_CODE_PROJ",
+                    max_rounds=2,
+                    runner=shared_code_fail_after_reset,
+                )
+            failed_code_ledger = next((repo / ".orchestrator" / "runs").glob("*.json"))
+
+            # Hop 2: fails during review before fixer runs -> must still not resurrect auth-gone on Hop 3
+            before_hop2 = set((repo / ".orchestrator" / "runs").glob("*.json"))
+            with self.assertRaises(RuntimeError):
+                orchestrator.run_resume(
+                    ledger_path=failed_code_ledger,
+                    max_rounds=2,
+                    runner=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("transient review error")),
+                )
+            hop2_ledger = next(iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - before_hop2))
+            hop2_meta = json.loads(hop2_ledger.read_text(encoding="utf-8"))["meta"]
+            self.assertIsNone(hop2_meta["initial_session_id"])
+            self.assertIsNone(hop2_meta["initial_fixer_session_id"])
+
+            hop3_fix_ids: list[str | None] = []
+            hop3_rev = 0
+
+            def hop3_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                nonlocal hop3_rev
+                if role == "review":
+                    hop3_rev += 1
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured=reject if hop3_rev == 1 else approve,
+                        session_id="rev-s",
+                    )
+                hop3_fix_ids.append(resume_id)
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-new")
+
+            self.assertEqual(
+                orchestrator.run_resume(ledger_path=hop2_ledger, max_rounds=2, runner=hop3_runner),
+                0,
+            )
+            self.assertEqual(hop3_fix_ids, [None])
+
+            # Same check for run_spec when a shared session resets and fallback fails before a new ID
+            spec_dir = Path(tmp).resolve() / "spec_reset"
+            spec_dir.mkdir()
+            spec_fix_step = 0
+
+            def shared_spec_fail_after_reset(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                nonlocal spec_fix_step
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-sp")
+                spec_fix_step += 1
+                if spec_fix_step == 1:
+                    (spec_dir / "s.md").write_text("# v1\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="spec-gone")
+                if resume_id == "spec-gone":
+                    raise adapters.SessionNotFoundError(agent.label(), role, resume_id, "session expired")
+                raise RuntimeError("transient fallback failure")
+
+            with self.assertRaises(RuntimeError):
+                orchestrator.run_spec(
+                    prompt="SHARED_SPEC_TASK",
+                    out_path=Path("s.md"),
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=spec_dir,
+                    max_rounds=2,
+                    runner=shared_spec_fail_after_reset,
+                )
+            failed_spec_ledger = next((spec_dir / ".orchestrator" / "runs").glob("*.json"))
+
+            # Even if initial_session_id were still populated in a ledger, explicit reset must not resurrect it
+            spec_fix_ids: list[str | None] = []
+            spec_rev = 0
+
+            def spec_resume_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                nonlocal spec_rev
+                if role == "review":
+                    spec_rev += 1
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured=reject if spec_rev == 1 else approve,
+                        session_id="rev-sp",
+                    )
+                spec_fix_ids.append(resume_id)
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="spec-fresh")
+
+            self.assertEqual(
+                orchestrator.run_resume(ledger_path=failed_spec_ledger, max_rounds=2, runner=spec_resume_runner),
+                0,
+            )
+            self.assertEqual(spec_fix_ids, [None])
+
+            # 4. Switching fixer temporarily to another agent and then back to the author must
+            #    recover the author's still-valid session ID.
+            switch_repo = Path(tmp).resolve() / "switch_back"
+            self._init_git_repo(switch_repo, {"a.py": "v = 1\n"})
+
+            def run1_author_then_limit(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code" and resume_id is None:
+                    (switch_repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-valid-1")
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-sw")
+                raise adapters.UsageLimitError(agent.label(), role, "claude quota reached")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                orchestrator.run_code(
+                    prompt="SWITCH_BACK_TASK",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=switch_repo,
+                    max_rounds=2,
+                    runner=run1_author_then_limit,
+                )
+            sw_ledger1 = next((switch_repo / ".orchestrator" / "runs").glob("*.json"))
+
+            # Hop 2: resume with temporary fixer agy (stops at max_rounds=2)
+            before_sw2 = set((switch_repo / ".orchestrator" / "runs").glob("*.json"))
+            temp_fix_ids: list[str | None] = []
+
+            def run2_temp_fixer(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    temp_fix_ids.append(resume_id)
+                    (switch_repo / "a.py").write_text("v = 3\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-temp-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-sw")
+
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=sw_ledger1, max_rounds=2, fixer_override="agy", runner=run2_temp_fixer
+                ),
+                1,
+            )
+            self.assertEqual(temp_fix_ids, [None])
+            sw_ledger2 = next(iter(set((switch_repo / ".orchestrator" / "runs").glob("*.json")) - before_sw2))
+
+            # Hop 3: switch --fixer back to claude -> must recover auth-valid-1
+            back_fix_ids: list[str | None] = []
+            sw3_rev = 0
+
+            def run3_back_to_author(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                nonlocal sw3_rev
+                if role == "review":
+                    sw3_rev += 1
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured=reject if sw3_rev == 1 else approve,
+                        session_id="rev-sw",
+                    )
+                back_fix_ids.append(resume_id)
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-valid-1")
+
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=sw_ledger2, max_rounds=2, fixer_override="claude", runner=run3_back_to_author
+                ),
+                0,
+            )
+            self.assertEqual(back_fix_ids, ["auth-valid-1"])
+
+            # 5. Explicit --session strictness survives resume when reviewer hits a usage limit
+            #    before the attached session is first used.
+            strict_repo = Path(tmp).resolve() / "strict_resume"
+            self._init_git_repo(strict_repo, {"a.py": "v = 1\n"})
+            (strict_repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+
+            def rev_limit_before_fix(agent, role, prompt, run_cwd, **kw):
+                raise adapters.UsageLimitError(agent.label(), role, "reviewer quota reached")
+
+            with mock.patch("orchestrator.run_agent", side_effect=rev_limit_before_fix):
+                rc_s1 = orchestrator.main(
+                    ["code", "Fix", "--dir", str(strict_repo), "--session", "ext-strict-1", "--max-rounds", "2"]
+                )
+            self.assertEqual(rc_s1, 2)
+            strict_ledger = next((strict_repo / ".orchestrator" / "runs").glob("*.json"))
+
+            strict_fix_calls: list[str | None] = []
+
+            def expired_attached_on_resume(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-alt")
+                strict_fix_calls.append(resume_id)
+                raise adapters.SessionNotFoundError(agent.label(), role, str(resume_id), "no rollout found")
+
+            with mock.patch("orchestrator.run_agent", side_effect=expired_attached_on_resume):
+                rc_s2 = orchestrator.main(["resume", str(strict_ledger), "--reviewer", "agy"])
+            self.assertEqual(rc_s2, 2)
+            self.assertEqual(strict_fix_calls, ["ext-strict-1"])
+
+            # 6. Explicit --session strictness survives a temporary --fixer switch and switch back
+            before_temp = set((strict_repo / ".orchestrator" / "runs").glob("*.json"))
+
+            def temp_fixer_stop(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-t")
+                (strict_repo / "a.py").write_text("v = 3\n", encoding="utf-8")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-temp-s")
+
+            with mock.patch("orchestrator.run_agent", side_effect=temp_fixer_stop):
+                rc_t1 = orchestrator.main(
+                    ["resume", str(strict_ledger), "--reviewer", "codex", "--fixer", "agy", "--max-rounds", "2"]
+                )
+            self.assertEqual(rc_t1, 1)
+            temp_ledger = next(iter(set((strict_repo / ".orchestrator" / "runs").glob("*.json")) - before_temp))
+
+            back_strict_calls: list[str | None] = []
+
+            def expired_after_switch_back(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-t")
+                back_strict_calls.append(resume_id)
+                raise adapters.SessionNotFoundError(agent.label(), role, str(resume_id), "no rollout found")
+
+            with mock.patch("orchestrator.run_agent", side_effect=expired_after_switch_back):
+                rc_t2 = orchestrator.main(["resume", str(temp_ledger), "--fixer", "claude"])
+            self.assertEqual(rc_t2, 2)
+            self.assertEqual(back_strict_calls, ["ext-strict-1"])
+
+            # 6b. Explicit --session strictness also survives `resume --author agy` when fixer stays claude
+            author_override_calls: list[str | None] = []
+
+            def expired_after_author_override(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-ao")
+                author_override_calls.append(resume_id)
+                raise adapters.SessionNotFoundError(agent.label(), role, str(resume_id), "no rollout found")
+
+            with mock.patch("orchestrator.run_agent", side_effect=expired_after_author_override):
+                rc_ao = orchestrator.main(
+                    ["resume", str(strict_ledger), "--author", "agy", "--reviewer", "codex"]
+                )
+            self.assertEqual(rc_ao, 2)
+            self.assertEqual(author_override_calls, ["ext-strict-1"])
+
+            # 7. --author-session where author omits session_id and reviewer hits usage limit before
+            #    first fix must still recover the supplied author session on resume (code & spec).
+            omit_repo = Path(tmp).resolve() / "author_omit_sid"
+            self._init_git_repo(omit_repo, {"a.py": "v = 1\n"})
+
+            def author_omits_sid_then_rev_limit(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    (omit_repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id=None)
+                raise adapters.UsageLimitError(agent.label(), role, "reviewer limit")
+
+            with mock.patch("orchestrator.run_agent", side_effect=author_omits_sid_then_rev_limit):
+                rc_o1 = orchestrator.main(
+                    [
+                        "code",
+                        "Task",
+                        "--dir",
+                        str(omit_repo),
+                        "--author",
+                        "claude",
+                        "--author-session",
+                        "ext-auth-omit",
+                        "--reviewer",
+                        "codex",
+                    ]
+                )
+            self.assertEqual(rc_o1, 2)
+            omit_ledger = next((omit_repo / ".orchestrator" / "runs").glob("*.json"))
+
+            omit_fix_ids: list[str | None] = []
+            omit_rev = 0
+
+            def resume_after_omitted_sid(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                nonlocal omit_rev
+                if role == "review":
+                    omit_rev += 1
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured=reject if omit_rev == 1 else approve,
+                        session_id="rev-o",
+                    )
+                omit_fix_ids.append(resume_id)
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="ext-auth-omit")
+
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=omit_ledger, reviewer_override="agy", runner=resume_after_omitted_sid
+                ),
+                0,
+            )
+            self.assertEqual(omit_fix_ids, ["ext-auth-omit"])
+
+            # Same for spec when author omits session_id (and also when ledger had null initial_fixer_session_id)
+            omit_spec_dir = Path(tmp).resolve() / "spec_omit_sid"
+            omit_spec_dir.mkdir()
+
+            def spec_author_omits_sid(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "spec":
+                    (omit_spec_dir / "s.md").write_text("# v1\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id=None)
+                raise adapters.UsageLimitError(agent.label(), role, "reviewer limit")
+
+            with mock.patch("orchestrator.run_agent", side_effect=spec_author_omits_sid):
+                rc_so1 = orchestrator.main(
+                    [
+                        "spec",
+                        "Write spec",
+                        "--out",
+                        "s.md",
+                        "--dir",
+                        str(omit_spec_dir),
+                        "--author",
+                        "claude",
+                        "--author-session",
+                        "ext-spec-omit",
+                        "--reviewer",
+                        "codex",
+                    ]
+                )
+            self.assertEqual(rc_so1, 2)
+            omit_spec_ledger = next((omit_spec_dir / ".orchestrator" / "runs").glob("*.json"))
+
+            # Verify both direct ledger and a ledger whose initial_fixer_session_id is null (not reset)
+            spec_omit_ids: list[str | None] = []
+            spec_omit_rev = 0
+
+            def resume_spec_omit(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                nonlocal spec_omit_rev
+                if role == "review":
+                    spec_omit_rev += 1
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured=reject if spec_omit_rev == 1 else approve,
+                        session_id="rev-so",
+                    )
+                spec_omit_ids.append(resume_id)
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="ext-spec-omit")
+
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=omit_spec_ledger, reviewer_override="agy", runner=resume_spec_omit
+                ),
+                0,
+            )
+            self.assertEqual(spec_omit_ids, ["ext-spec-omit"])
+
+            # 8. Pending fixer reply restores the active session ID even when the needs_human
+            #    response omits session_id (both --session and a separate fixer reusing its session).
+            pending_repo = Path(tmp).resolve() / "pending_omit_sid"
+            self._init_git_repo(pending_repo, {"a.py": "v = 1\n"})
+            (pending_repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+
+            def session_fixer_needs_human_no_sid(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-p1")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured={"status": "needs_human", "summary": "Confirm", "questions": ["Proceed?"]},
+                    session_id=None,
+                )
+
+            with self.assertRaises(orchestrator.HumanInputRequired):
+                orchestrator.run_code(
+                    prompt="Fix with attached session",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=pending_repo,
+                    skip_author=True,
+                    initial_author_session="ext-pending-1",
+                    strict_session_id="ext-pending-1",
+                    runner=session_fixer_needs_human_no_sid,
+                    input_fn=lambda _: "q",
+                )
+            pending_ledger1 = next((pending_repo / ".orchestrator" / "runs").glob("*.json"))
+
+            reply_resume_ids1: list[str | None] = []
+
+            def finish_pending1(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    reply_resume_ids1.append(resume_id)
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id=None)
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-p1")
+
+            ans1 = iter(["yes", ""])
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=pending_ledger1, runner=finish_pending1, input_fn=lambda _: next(ans1)
+                ),
+                0,
+            )
+            self.assertEqual(reply_resume_ids1, ["ext-pending-1"])
+
+            # Separate fixer (author=claude, fixer=agy): fix-1 gets agy-sess-1, fix-2 asks for
+            # human input without echoing session_id -> resume sends reply to agy-sess-1.
+            sep_repo = Path(tmp).resolve() / "sep_pending_omit_sid"
+            self._init_git_repo(sep_repo, {"a.py": "v = 1\n"})
+            agy_fix_turn = 0
+
+            def sep_fixer_needs_human_no_sid(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                nonlocal agy_fix_turn
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-p2")
+                if agent.name == "claude":
+                    (sep_repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-c2")
+                agy_fix_turn += 1
+                if agy_fix_turn == 1:
+                    (sep_repo / "a.py").write_text("v = 3\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-sess-1")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured={"status": "needs_human", "summary": "Confirm", "questions": ["Keep?"]},
+                    session_id=None,
+                )
+
+            with self.assertRaises(orchestrator.HumanInputRequired):
+                orchestrator.run_code(
+                    prompt="Implement and fix",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("agy"),
+                    cwd=sep_repo,
+                    max_rounds=3,
+                    runner=sep_fixer_needs_human_no_sid,
+                    input_fn=lambda _: "q",
+                )
+            pending_ledger2 = next((sep_repo / ".orchestrator" / "runs").glob("*.json"))
+
+            reply_resume_ids2: list[str | None] = []
+
+            def finish_pending2(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    reply_resume_ids2.append(resume_id)
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-sess-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-p2")
+
+            ans2 = iter(["keep it", ""])
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=pending_ledger2, runner=finish_pending2, input_fn=lambda _: next(ans2)
+                ),
+                0,
+            )
+            self.assertEqual(reply_resume_ids2, ["agy-sess-1"])
+
+            # 9. Legacy pre-upgrade --session checkpoint (has resumed_review=True and
+            #    initial_session_id, but no strict_session_id / strict_initial_session /
+            #    initial_fixer_session_id) must still fail loudly when the attachment expired.
+            legacy_data = json.loads(strict_ledger.read_text(encoding="utf-8"))
+            for key in ("strict_session_id", "strict_initial_session", "initial_fixer_session_id", "fresh_fixer", "fixer_session_reset"):
+                legacy_data["meta"].pop(key, None)
+            legacy_ledger = strict_repo / "legacy-attached.json"
+            legacy_ledger.write_text(json.dumps(legacy_data), encoding="utf-8")
+
+            legacy_fix_calls: list[str | None] = []
+
+            def expired_legacy_attachment(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-leg")
+                legacy_fix_calls.append(resume_id)
+                raise adapters.SessionNotFoundError(agent.label(), role, str(resume_id), "no rollout found")
+
+            with mock.patch("orchestrator.run_agent", side_effect=expired_legacy_attachment):
+                rc_leg = orchestrator.main(["resume", str(legacy_ledger), "--reviewer", "agy"])
+            self.assertEqual(rc_leg, 2)
+            self.assertEqual(legacy_fix_calls, ["ext-strict-1"])
+
+    def test_author_session_reuses_session_for_spec_and_code_author_and_validates_conflicts(self) -> None:
+        reject = {
+            "approved": False,
+            "summary": "Needs fix",
+            "blocking": [{"location": "a.py:1", "issue": "gap", "suggested_fix": "fix"}],
+            "non_blocking": [],
+        }
+        approve = {"approved": True, "summary": "Good", "blocking": [], "non_blocking": []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+
+            # 1. Invalid combinations are rejected loudly
+            for bad_argv in (
+                ["code", "Task", "--dir", str(repo), "--author-session", "   ", "--dry-run"],
+                ["code", "Task", "--dir", str(repo), "--session", "s1", "--author-session", "s2", "--dry-run"],
+                ["code", "Task", "--dir", str(repo), "--skip-author", "--author-session", "s2", "--dry-run"],
+                ["spec", "Task", "--out", "s.md", "--dir", str(repo), "--skip-author", "--author-session", "s2", "--dry-run"],
+            ):
+                self.assertEqual(orchestrator.main(bad_argv), 2, bad_argv)
+
+            # 2. `spec --author-session` runs author in existing session and reuses it for fixer by default
+            spec_calls: list[dict] = []
+
+            def spec_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                spec_calls.append({"agent": agent.name, "role": role, "resume_id": resume_id})
+                if role == "spec":
+                    (repo / "spec.md").write_text("# Spec\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="shared-s1")
+                rev_n = sum(1 for c in spec_calls if c["role"] == "review")
+                return adapters.RunResult(
+                    agent.label(), [], 0, 0.1, "", structured=reject if rev_n == 1 else approve, session_id="rev-s"
+                )
+
+            with mock.patch("orchestrator.run_agent", side_effect=spec_runner):
+                rc_spec = orchestrator.main(
+                    [
+                        "spec",
+                        "Write auth spec",
+                        "--out",
+                        "spec.md",
+                        "--dir",
+                        str(repo),
+                        "--author",
+                        "claude",
+                        "--author-session",
+                        "shared-s1",
+                        "--reviewer",
+                        "codex",
+                    ]
+                )
+            self.assertEqual(rc_spec, 0)
+            self.assertEqual(
+                [(c["role"], c["resume_id"]) for c in spec_calls],
+                [("spec", "shared-s1"), ("review", None), ("spec", "shared-s1"), ("review", "rev-s")],
+            )
+
+            # 3. `code --author-session` runs coder in the same session, and supports --fresh-fixer
+            code_calls: list[dict] = []
+
+            def code_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                code_calls.append({"agent": agent.name, "role": role, "resume_id": resume_id})
+                if role == "code":
+                    (repo / "a.py").write_text(f"v = {len(code_calls)}\n", encoding="utf-8")
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured=DONE,
+                        session_id=resume_id or f"fresh-{len(code_calls)}",
+                    )
+                rev_n = sum(1 for c in code_calls if c["role"] == "review")
+                return adapters.RunResult(
+                    agent.label(), [], 0, 0.1, "", structured=reject if rev_n == 1 else approve, session_id="rev-c"
+                )
+
+            with mock.patch("orchestrator.run_agent", side_effect=code_runner):
+                rc_code = orchestrator.main(
+                    [
+                        "code",
+                        "--spec",
+                        "spec.md",
+                        "--dir",
+                        str(repo),
+                        "--author",
+                        "claude",
+                        "--author-session",
+                        "shared-s1",
+                        "--reviewer",
+                        "codex",
+                    ]
+                )
+            self.assertEqual(rc_code, 0)
+            self.assertEqual(
+                [(c["role"], c["resume_id"]) for c in code_calls],
+                [("code", "shared-s1"), ("review", None), ("code", "shared-s1"), ("review", "rev-c")],
+            )
+
+            # With --fresh-fixer, author still resumes shared-s1 while fixer starts fresh
+            code_calls.clear()
+            with mock.patch("orchestrator.run_agent", side_effect=code_runner):
+                rc_fresh = orchestrator.main(
+                    [
+                        "code",
+                        "--spec",
+                        "spec.md",
+                        "--dir",
+                        str(repo),
+                        "--author",
+                        "claude",
+                        "--author-session",
+                        "shared-s1",
+                        "--fresh-fixer",
+                        "--reviewer",
+                        "codex",
+                    ]
+                )
+            self.assertEqual(rc_fresh, 0)
+            self.assertEqual(
+                [(c["role"], c["resume_id"]) for c in code_calls],
+                [("code", "shared-s1"), ("review", None), ("code", None), ("review", "rev-c")],
+            )
+
+            # With cross-agent fixer, author resumes shared-s1 while fixer uses its own session across rounds
+            cross_calls: list[dict] = []
+
+            def cross_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                cross_calls.append({"agent": agent.name, "role": role, "resume_id": resume_id})
+                if role == "code":
+                    (repo / "a.py").write_text(f"v = {len(cross_calls)}\n", encoding="utf-8")
+                    sid = "shared-s1" if agent.name == "claude" else "agy-fix-1"
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id=sid)
+                rev_n = sum(1 for c in cross_calls if c["role"] == "review")
+                return adapters.RunResult(
+                    agent.label(), [], 0, 0.1, "", structured=reject if rev_n < 3 else approve, session_id="rev-x"
+                )
+
+            with mock.patch("orchestrator.run_agent", side_effect=cross_runner):
+                rc_cross = orchestrator.main(
+                    [
+                        "code",
+                        "--spec",
+                        "spec.md",
+                        "--dir",
+                        str(repo),
+                        "--author",
+                        "claude",
+                        "--author-session",
+                        "shared-s1",
+                        "--fixer",
+                        "agy",
+                        "--reviewer",
+                        "codex",
+                    ]
+                )
+            self.assertEqual(rc_cross, 0)
+            self.assertEqual(
+                [(c["agent"], c["role"], c["resume_id"]) for c in cross_calls if c["role"] == "code"],
+                [
+                    ("claude", "code", "shared-s1"),
+                    ("agy", "code", None),
+                    ("agy", "code", "agy-fix-1"),
+                ],
+            )
 
 
 if __name__ == "__main__":
