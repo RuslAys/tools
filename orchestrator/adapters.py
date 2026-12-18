@@ -26,6 +26,16 @@ _USAGE_LIMIT_PATTERNS = (
     re.compile(r"(?i)\b(?:http|status|error|code)\s*[:=]?\s*429\b|\b429\s+too\s+many\s+requests\b"),
 )
 
+_SESSION_NOT_FOUND_PATTERNS = (
+    re.compile(r"(?i)\bno\s+rollout\s+found\b"),
+    re.compile(r"(?i)\bno\s+(?:recorded\s+)?(?:session|conversation|thread)\s+found\b"),
+    re.compile(
+        r"(?i)\b(?:session|conversation|thread)(?:\s+id)?\s+"
+        r"(?:['\"`]?[A-Za-z0-9._:-]+['\"`]?\s+)?(?:not\s+found|does\s+not\s+exist|missing|expired)\b"
+    ),
+    re.compile(r"(?i)\b(?:unknown|invalid|missing)\s+(?:session|conversation|thread)(?:\s+id)?\b"),
+)
+
 
 class UsageLimitError(RuntimeError):
     """Raised when an agent CLI stops due to quota, rate, credit, or usage limits."""
@@ -37,8 +47,25 @@ class UsageLimitError(RuntimeError):
         super().__init__(f"{agent} hit its usage/quota limit during {role} step: {detail}")
 
 
+class SessionNotFoundError(RuntimeError):
+    """Raised when an agent CLI cannot restore a requested session ID."""
+
+    def __init__(self, agent: str, role: str, session_id: str, detail: str):
+        self.agent = agent
+        self.role = role
+        self.session_id = session_id
+        self.detail = detail
+        super().__init__(
+            f"{agent} could not restore session {session_id!r} during {role} step: {detail}"
+        )
+
+
 def is_usage_limit_error(text: str) -> bool:
     return any(p.search(text) for p in _USAGE_LIMIT_PATTERNS)
+
+
+def is_session_not_found_error(text: str) -> bool:
+    return any(p.search(text) for p in _SESSION_NOT_FOUND_PATTERNS)
 
 
 def _short_error_detail(raw: str, max_chars: int = 240) -> str:
@@ -204,8 +231,10 @@ def _build_command(
 
     if agent.name == "codex":
         if resume_id:
-            # codex exec resume inherits sandbox settings and does not accept -s or --add-dir
+            # codex exec resume does not accept -s or --add-dir; enforce read-only via -c on review
             cmd = ["codex", "exec", "resume", resume_id, "--json"]
+            if role == "review":
+                cmd += ["-c", 'sandbox_mode="read-only"']
         else:
             sandbox = "read-only" if role == "review" else "workspace-write"
             cmd = ["codex", "exec", "-s", sandbox, "--json"]
@@ -570,6 +599,8 @@ def run_agent(
             if is_usage_limit_error(combined_err):
                 raise UsageLimitError(agent.label(), role, _short_error_detail(combined_err))
             err_tail = (stderr or text or stdout or "").strip()[-600:]
+            if resume_id and is_session_not_found_error(combined_err):
+                raise SessionNotFoundError(agent.label(), role, resume_id, err_tail or combined_err[-600:])
             raise RuntimeError(
                 f"{agent.label()} exited {proc.returncode} during {role} step: {err_tail}"
             )

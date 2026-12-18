@@ -149,6 +149,32 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(cmd_xr[:4], ["codex", "exec", "resume", "thr-123"])
         self.assertNotIn("-s", cmd_xr)
         self.assertNotIn("--add-dir", cmd_xr)
+        self.assertNotIn('sandbox_mode="read-only"', cmd_xr)
+
+        # Resuming a review session preserves read-only flags and verdict schema
+        cmd_cr, _ = adapters._build_command(
+            adapters.AgentChoice("claude"), "review", "re-check", SCHEMA, "rev-c1", 60, None
+        )
+        self.assertEqual(cmd_cr[cmd_cr.index("--permission-mode") + 1], "plan")
+        self.assertEqual(cmd_cr[cmd_cr.index("--resume") + 1], "rev-c1")
+        self.assertIn("--json-schema", cmd_cr)
+
+        cmd_ar, _ = adapters._build_command(
+            adapters.AgentChoice("agy"), "review", "re-check", SCHEMA, "rev-a1", 60, None
+        )
+        self.assertEqual(cmd_ar[cmd_ar.index("--mode") + 1], "plan")
+        self.assertEqual(cmd_ar[cmd_ar.index("--resume") + 1], "rev-a1")
+        self.assertEqual(cmd_ar[cmd_ar.index("--json-schema") + 1], str(SCHEMA))
+
+        cmd_xrev, _ = adapters._build_command(
+            adapters.AgentChoice("codex", None, "high"), "review", "re-check", SCHEMA, "rev-x1", 60, out_file
+        )
+        self.assertEqual(cmd_xrev[:4], ["codex", "exec", "resume", "rev-x1"])
+        self.assertEqual(cmd_xrev[cmd_xrev.index("--output-schema") + 1], str(SCHEMA))
+        self.assertNotIn("-s", cmd_xrev)
+        c_values = [cmd_xrev[i + 1] for i, tok in enumerate(cmd_xrev) if tok == "-c"]
+        self.assertIn('sandbox_mode="read-only"', c_values)
+        self.assertIn("model_reasoning_effort=high", c_values)
 
     def test_extra_dirs_forwarded_safely(self) -> None:
         extras = (Path("lib-a"), Path("lib-b"))
@@ -305,6 +331,24 @@ class AdapterTests(unittest.TestCase):
         ):
             self.assertFalse(adapters.is_usage_limit_error(normal), normal)
 
+    def test_session_not_found_error_detection(self) -> None:
+        for msg in (
+            "codex exited 1 during review step: Error: no rollout found for thread 0195abc",
+            "No recorded session found",
+            "claude exited 1 during review step: No conversation found with session ID: s-1",
+            "agy exited 1 during review step: conversation 'conv-9' does not exist",
+            "Invalid session ID: rev-9",
+        ):
+            self.assertTrue(adapters.is_session_not_found_error(msg), msg)
+        for normal in (
+            "FileNotFoundError: missing spec.md",
+            "CLI binary 'codex' not found on PATH",
+            "Error: Not logged in",
+            "429 Too Many Requests: rate limit reached",
+            "codex timed out after 600s during review step",
+        ):
+            self.assertFalse(adapters.is_session_not_found_error(normal), normal)
+
 
 class OrchestratorLoopTests(unittest.TestCase):
     def test_spec_loop_resumes_same_fixer_and_approves_round_2(self) -> None:
@@ -338,6 +382,7 @@ class OrchestratorLoopTests(unittest.TestCase):
                             ],
                             "non_blocking": [],
                         },
+                        session_id="s-rev",
                     )
                 if len(calls) == 3:
                     (cwd / "specs" / "auth.md").write_text("# v2 with TTL\n", encoding="utf-8")
@@ -351,6 +396,7 @@ class OrchestratorLoopTests(unittest.TestCase):
                     0.1,
                     "",
                     structured={"approved": True, "summary": "Clean", "blocking": [], "non_blocking": []},
+                    session_id="s-rev",
                 )
 
             rc = orchestrator.run_spec(
@@ -365,10 +411,10 @@ class OrchestratorLoopTests(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
             self.assertEqual([c["role"] for c in calls], ["spec", "review", "spec", "review"])
-            # Reviewer is always fresh; same-agent fixer resumes author's session
+            # Reviewer reuses its session across rounds by default; same-agent fixer resumes author's session
             self.assertIsNone(calls[1]["resume_id"])
             self.assertEqual(calls[2]["resume_id"], "s-auth")
-            self.assertIsNone(calls[3]["resume_id"])
+            self.assertEqual(calls[3]["resume_id"], "s-rev")
 
             self.assertFalse((cwd / ".orchestrator" / "runs").exists())
             self.assertFalse((cwd / ".orchestrator").exists())
@@ -3199,6 +3245,780 @@ class OrchestratorLoopTests(unittest.TestCase):
             self.assertEqual(rc_crafted, 0)
             self.assertFalse(crafted_ledger.exists())
             self.assertTrue(unrelated_ledger.exists())
+
+    def test_reviewer_session_reuse_default_and_fresh_reviewer_flag(self) -> None:
+        reject = {
+            "approved": False,
+            "summary": "Fix edge case",
+            "blocking": [{"location": "a.py:1", "issue": "Zero unhandled", "suggested_fix": "Handle 0"}],
+            "non_blocking": [],
+        }
+        approve = {"approved": True, "summary": "Good", "blocking": [], "non_blocking": []}
+
+        # 1. Default code loop reuses reviewer session across rounds with concise follow-up prompt
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            calls: list[dict] = []
+
+            def reuse_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                calls.append({"role": role, "prompt": prompt, "resume_id": resume_id})
+                if role == "code":
+                    step_n = sum(1 for c in calls if c["role"] == "code")
+                    (repo / "a.py").write_text(f"v = {step_n + 1}\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-1")
+                rev_n = sum(1 for c in calls if c["role"] == "review")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured=reject if rev_n == 1 else approve,
+                    session_id="rev-1",
+                )
+
+            rc = orchestrator.run_code(
+                prompt="Update v",
+                spec_path=None,
+                verify_cmd=None,
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=repo,
+                project_text="UNIQUE_PROJECT_CTX",
+                runner=reuse_runner,
+            )
+            self.assertEqual(rc, 0)
+            reviews = [c for c in calls if c["role"] == "review"]
+            self.assertEqual([r["resume_id"] for r in reviews], [None, "rev-1"])
+            self.assertIn("UNIQUE_PROJECT_CTX", reviews[0]["prompt"])
+            self.assertNotIn("UNIQUE_PROJECT_CTX", reviews[1]["prompt"])
+            self.assertIn("v = 3", reviews[1]["prompt"])
+
+        # 2. --fresh-reviewer via CLI forces a fresh reviewer session per round in both code and spec
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            code_calls: list[dict] = []
+
+            def fresh_code_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                code_calls.append({"role": role, "prompt": prompt, "resume_id": resume_id})
+                if role == "code":
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-1")
+                rev_n = sum(1 for c in code_calls if c["role"] == "review")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured=reject if rev_n == 1 else approve,
+                    session_id=f"rev-{rev_n}",
+                )
+
+            with mock.patch("orchestrator.run_agent", side_effect=fresh_code_runner):
+                rc_code = orchestrator.main(
+                    [
+                        "code",
+                        "Update v",
+                        "--dir",
+                        str(repo),
+                        "--project",
+                        "FRESH_CTX",
+                        "--fresh-reviewer",
+                    ]
+                )
+            self.assertEqual(rc_code, 0)
+            code_reviews = [c for c in code_calls if c["role"] == "review"]
+            self.assertEqual([r["resume_id"] for r in code_reviews], [None, None])
+            self.assertIn("FRESH_CTX", code_reviews[0]["prompt"])
+            self.assertIn("FRESH_CTX", code_reviews[1]["prompt"])
+
+            spec_calls: list[dict] = []
+
+            def fresh_spec_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                spec_calls.append({"role": role, "prompt": prompt, "resume_id": resume_id})
+                if role == "spec":
+                    (repo / "spec.md").write_text("# Spec\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-s")
+                rev_n = sum(1 for c in spec_calls if c["role"] == "review")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured=reject if rev_n == 1 else approve,
+                    session_id=f"rev-s-{rev_n}",
+                )
+
+            with mock.patch("orchestrator.run_agent", side_effect=fresh_spec_runner):
+                rc_spec = orchestrator.main(
+                    [
+                        "spec",
+                        "Draft spec",
+                        "--out",
+                        "spec.md",
+                        "--dir",
+                        str(repo),
+                        "--project",
+                        "FRESH_SPEC_CTX",
+                        "--fresh-reviewer",
+                    ]
+                )
+            self.assertEqual(rc_spec, 0)
+            spec_reviews = [c for c in spec_calls if c["role"] == "review"]
+            self.assertEqual([r["resume_id"] for r in spec_reviews], [None, None])
+            self.assertIn("FRESH_SPEC_CTX", spec_reviews[1]["prompt"])
+
+        # 3. resume preserves reviewer session (and effort changes), drops it on agent/model switch,
+        #    inherits fresh_reviewer from ledger, and respects --fresh-reviewer / --no-fresh-reviewer.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+
+            def max_round_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-9")
+                return adapters.RunResult(
+                    agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-9"
+                )
+
+            rc1 = orchestrator.run_code(
+                prompt="Update v",
+                spec_path=None,
+                verify_cmd=None,
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex", "gpt-6.2-sol", "high"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=repo,
+                max_rounds=1,
+                runner=max_round_runner,
+            )
+            self.assertEqual(rc1, 1)
+            orig_ledger = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            saved_reuse_text = orig_ledger.read_text(encoding="utf-8")
+
+            # 3a. Same reviewer agent+model (even with changed effort) resumes rev-9
+            seen: list[tuple[str, str | None, str | None]] = []
+
+            def capture_approve(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                seen.append((agent.label(), agent.effort, resume_id))
+                return adapters.RunResult(
+                    agent.label(), [], 0, 0.1, "", structured=approve, session_id=resume_id or "rev-new"
+                )
+
+            copy_a = repo / "copy-a.json"
+            copy_a.write_text(saved_reuse_text, encoding="utf-8")
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=copy_a, reviewer_effort_override="medium", runner=capture_approve
+                ),
+                0,
+            )
+            self.assertEqual(seen, [("codex:gpt-6.2-sol", "medium", "rev-9")])
+
+            # 3b. Switching reviewer model drops rev-9
+            seen.clear()
+            copy_b = repo / "copy-b.json"
+            copy_b.write_text(saved_reuse_text, encoding="utf-8")
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=copy_b, reviewer_override="codex:o3", runner=capture_approve
+                ),
+                0,
+            )
+            self.assertEqual(seen, [("codex:o3", "high", None)])
+
+            # 3c. CLI `resume --fresh-reviewer` overrides reused-session ledger to fresh
+            seen.clear()
+            copy_c = repo / "copy-c.json"
+            copy_c.write_text(saved_reuse_text, encoding="utf-8")
+            with mock.patch("orchestrator.run_agent", side_effect=capture_approve):
+                self.assertEqual(
+                    orchestrator.main(["resume", str(copy_c), "--fresh-reviewer"]),
+                    0,
+                )
+            self.assertEqual(seen, [("codex:gpt-6.2-sol", "high", None)])
+
+            # 3d. Ledger recorded with fresh_reviewer=True stays fresh on resume,
+            #     unless overridden with --no-fresh-reviewer
+            fresh_data = json.loads(saved_reuse_text)
+            fresh_data["meta"]["fresh_reviewer"] = True
+            copy_d = repo / "copy-d.json"
+            copy_d.write_text(json.dumps(fresh_data), encoding="utf-8")
+            seen.clear()
+            self.assertEqual(orchestrator.run_resume(ledger_path=copy_d, runner=capture_approve), 0)
+            self.assertEqual(seen, [("codex:gpt-6.2-sol", "high", None)])
+
+            seen.clear()
+            with mock.patch("orchestrator.run_agent", side_effect=capture_approve):
+                self.assertEqual(
+                    orchestrator.main(["resume", str(copy_d), "--no-fresh-reviewer"]),
+                    0,
+                )
+            self.assertEqual(seen, [("codex:gpt-6.2-sol", "high", "rev-9")])
+
+            # 3e. Multi-hop resume: if fixer pauses before review runs, initial_reviewer_session_id persists
+            hop1_data = json.loads(saved_reuse_text)
+            hop1_data["steps"].append(
+                {
+                    "step": "fix-1",
+                    "agent": "claude",
+                    "session_id": "auth-9",
+                    "turn": {"status": "needs_human", "summary": "Check", "questions": ["Proceed?"]},
+                }
+            )
+            hop1_ledger = repo / "hop1.json"
+            hop1_ledger.write_text(json.dumps(hop1_data), encoding="utf-8")
+
+            def repause_fixer(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured={"status": "needs_human", "summary": "Again", "questions": ["Sure?"]},
+                    session_id="auth-9",
+                )
+
+            before_ledgers = set((repo / ".orchestrator" / "runs").glob("*.json"))
+            answers = iter(["yes", "", "q"])
+            with self.assertRaises(orchestrator.HumanInputRequired):
+                orchestrator.run_resume(
+                    ledger_path=hop1_ledger,
+                    runner=repause_fixer,
+                    input_fn=lambda _: next(answers),
+                )
+            new_ledgers = set((repo / ".orchestrator" / "runs").glob("*.json")) - before_ledgers
+            self.assertEqual(len(new_ledgers), 1)
+            hop2_ledger = next(iter(new_ledgers))
+            self.assertEqual(
+                json.loads(hop2_ledger.read_text(encoding="utf-8"))["meta"]["initial_reviewer_session_id"],
+                "rev-9",
+            )
+
+            hop3_seen: list[tuple[str, str | None]] = []
+
+            def finish_hop3(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                hop3_seen.append((role, resume_id))
+                if role == "code":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-9")
+                return adapters.RunResult(
+                    agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-9"
+                )
+
+            answers3 = iter(["yes", ""])
+            rc_hop3 = orchestrator.run_resume(
+                ledger_path=hop2_ledger,
+                runner=finish_hop3,
+                input_fn=lambda _: next(answers3),
+            )
+            self.assertEqual(rc_hop3, 0)
+            self.assertEqual(hop3_seen, [("code", "auth-9"), ("review", "rev-9")])
+
+    def test_resumed_reviewer_gets_updated_project_file_in_spec_and_code(self) -> None:
+        reject = {
+            "approved": False,
+            "summary": "Needs work",
+            "blocking": [{"location": "spec.md", "issue": "gap", "suggested_fix": "fix"}],
+            "non_blocking": [],
+        }
+        approve = {"approved": True, "summary": "Good", "blocking": [], "non_blocking": []}
+
+        # 1. Spec loop: editing --project-file before resume injects updated context on the first resumed review only
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            proj_file = cwd / "PROJECT.md"
+            proj_file.write_text("RULE_V1: Python 3.10\n", encoding="utf-8")
+
+            def spec_run1(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "spec":
+                    (cwd / "spec.md").write_text("# v1\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-1")
+
+            rc1 = orchestrator.run_spec(
+                prompt="Write spec",
+                out_path=Path("spec.md"),
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=cwd,
+                project_file=proj_file,
+                max_rounds=1,
+                runner=spec_run1,
+            )
+            self.assertEqual(rc1, 1)
+            ledger = next((cwd / ".orchestrator" / "runs").glob("*.json"))
+
+            proj_file.write_text("RULE_V2: Must support offline mode\n", encoding="utf-8")
+            resumed_reviews: list[dict] = []
+
+            def spec_run2(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "review":
+                    resumed_reviews.append({"prompt": prompt, "resume_id": resume_id})
+                    verdict = reject if len(resumed_reviews) == 1 else approve
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=verdict, session_id="rev-1")
+                (cwd / "spec.md").write_text("# v2\n", encoding="utf-8")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-1")
+
+            rc2 = orchestrator.run_resume(ledger_path=ledger, max_rounds=3, runner=spec_run2)
+            self.assertEqual(rc2, 0)
+            self.assertEqual([r["resume_id"] for r in resumed_reviews], ["rev-1", "rev-1"])
+            self.assertIn("RULE_V2: Must support offline mode", resumed_reviews[0]["prompt"])
+            self.assertNotIn("RULE_V2: Must support offline mode", resumed_reviews[1]["prompt"])
+
+        # 2. Code loop: editing --project-file across multi-hop resume still reaches the resumed reviewer
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            proj_file = repo / "PROJECT.md"
+            proj_file.write_text("CODE_RULE_V1\n", encoding="utf-8")
+
+            def code_run1(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    if resume_id is None:
+                        return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-c")
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured={"status": "needs_human", "summary": "Confirm", "questions": ["Proceed?"]},
+                        session_id="auth-c",
+                    )
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-c")
+
+            with self.assertRaises(orchestrator.HumanInputRequired):
+                orchestrator.run_code(
+                    prompt="Update v",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    project_file=proj_file,
+                    max_rounds=2,
+                    runner=code_run1,
+                    input_fn=lambda _: "q",
+                )
+            ledger1 = next((repo / ".orchestrator" / "runs").glob("*.json"))
+
+            # Edit project file, then resume and pause fixer again before review runs
+            proj_file.write_text("CODE_RULE_V2: Zero allocations\n", encoding="utf-8")
+            before = set((repo / ".orchestrator" / "runs").glob("*.json"))
+            answers_hop2 = iter(["yes", "", "q"])
+            with self.assertRaises(orchestrator.HumanInputRequired):
+                orchestrator.run_resume(
+                    ledger_path=ledger1,
+                    runner=lambda agent, role, prompt, run_cwd, **kw: adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured={"status": "needs_human", "summary": "Again", "questions": ["Sure?"]},
+                        session_id="auth-c",
+                    ),
+                    input_fn=lambda _: next(answers_hop2),
+                )
+            new_ledgers = set((repo / ".orchestrator" / "runs").glob("*.json")) - before
+            self.assertEqual(len(new_ledgers), 1)
+            ledger2 = next(iter(new_ledgers))
+
+            code_reviews: list[dict] = []
+
+            def code_run3(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-c")
+                code_reviews.append({"prompt": prompt, "resume_id": resume_id})
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-c")
+
+            answers_hop3 = iter(["yes", ""])
+            rc3 = orchestrator.run_resume(
+                ledger_path=ledger2,
+                runner=code_run3,
+                input_fn=lambda _: next(answers_hop3),
+            )
+            self.assertEqual(rc3, 0)
+            self.assertEqual(len(code_reviews), 1)
+            self.assertEqual(code_reviews[0]["resume_id"], "rev-c")
+            self.assertIn("CODE_RULE_V2: Zero allocations", code_reviews[0]["prompt"])
+
+    def test_reviewer_session_mismatch_discards_verdict_and_reruns_fresh(self) -> None:
+        reject = {
+            "approved": False,
+            "summary": "Fix bug",
+            "blocking": [{"location": "a.py:1", "issue": "bug", "suggested_fix": "fix"}],
+            "non_blocking": [],
+        }
+        approve = {"approved": True, "summary": "Approved", "blocking": [], "non_blocking": []}
+
+        # 1. Code loop: deleted reviewer thread silently starts a new session and returns approved=True;
+        #    orchestrator MUST discard that approval and re-run fresh with full task & project context.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            review_calls: list[dict] = []
+
+            def code_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-1")
+                review_calls.append({"prompt": prompt, "resume_id": resume_id})
+                n = len(review_calls)
+                if n == 1:
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-1")
+                if n == 2:
+                    # Stale resume attempt silently gets a new thread ID and falsely approves
+                    return adapters.RunResult(
+                        agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-unexpected"
+                    )
+                if n == 3:
+                    # Fresh full-context fallback catches a remaining bug and creates rev-fresh
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-fresh")
+                # Round 3 resumes the valid rev-fresh session
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-fresh")
+
+            rc = orchestrator.run_code(
+                prompt="MUST_KEEP_INVARIANT",
+                spec_path=None,
+                verify_cmd=None,
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=repo,
+                project_text="CRITICAL_PROJECT_RULE",
+                max_rounds=3,
+                runner=code_runner,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                [c["resume_id"] for c in review_calls],
+                [None, "rev-1", None, "rev-fresh"],
+            )
+            # The fresh retry (call #3) got full task + project context; round 3 resumed rev-fresh
+            self.assertIn("MUST_KEEP_INVARIANT", review_calls[2]["prompt"])
+            self.assertIn("CRITICAL_PROJECT_RULE", review_calls[2]["prompt"])
+            self.assertNotIn("CRITICAL_PROJECT_RULE", review_calls[3]["prompt"])
+
+        # 2. Spec loop: returning session_id=None on resume also discards verdict and retries fresh
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            spec_reviews: list[dict] = []
+
+            def spec_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "spec":
+                    (cwd / "spec.md").write_text("# Spec\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-s")
+                spec_reviews.append({"prompt": prompt, "resume_id": resume_id})
+                n = len(spec_reviews)
+                if n == 1:
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-s1")
+                if n == 2:
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id=None)
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-s2")
+
+            rc_spec = orchestrator.run_spec(
+                prompt="SPEC_REQUIREMENT_X",
+                out_path=Path("spec.md"),
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=cwd,
+                project_text="SPEC_PROJECT_RULE",
+                max_rounds=3,
+                runner=spec_runner,
+            )
+            self.assertEqual(rc_spec, 0)
+            self.assertEqual([c["resume_id"] for c in spec_reviews], [None, "rev-s1", None])
+            self.assertIn("SPEC_REQUIREMENT_X", spec_reviews[2]["prompt"])
+            self.assertIn("SPEC_PROJECT_RULE", spec_reviews[2]["prompt"])
+
+    def test_missing_reviewer_session_error_falls_back_to_fresh_review(self) -> None:
+        reject = {
+            "approved": False,
+            "summary": "Fix bug",
+            "blocking": [{"location": "a.py:1", "issue": "bug", "suggested_fix": "fix"}],
+            "non_blocking": [],
+        }
+        approve = {"approved": True, "summary": "Good", "blocking": [], "non_blocking": []}
+
+        # 1. Code loop: Codex "no rollout found" on resume falls back to fresh full-context review
+        #    and if that fresh review later fails, the saved ledger does NOT retry the dead session.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+
+            def init_code_runner(agent, role, prompt, run_cwd, **kw):
+                if role == "code":
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-deleted")
+
+            rc1 = orchestrator.run_code(
+                prompt="TASK_KEEP_INVARIANT",
+                spec_path=None,
+                verify_cmd=None,
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=repo,
+                project_text="PROJ_RULE_1",
+                max_rounds=1,
+                runner=init_code_runner,
+            )
+            self.assertEqual(rc1, 1)
+            orig_ledger = next((repo / ".orchestrator" / "runs").glob("*.json"))
+
+            # First resume: rev-deleted raises "no rollout found", fresh fallback hits a transient error
+            before = set((repo / ".orchestrator" / "runs").glob("*.json"))
+            attempt1_calls: list[dict] = []
+
+            def fail_after_fallback(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                attempt1_calls.append({"resume_id": resume_id, "prompt": prompt})
+                if resume_id == "rev-deleted":
+                    raise RuntimeError("codex exited 1 during review step: Error: no rollout found for thread rev-deleted")
+                raise RuntimeError("transient network failure")
+
+            with self.assertRaises(RuntimeError):
+                orchestrator.run_resume(ledger_path=orig_ledger, max_rounds=2, runner=fail_after_fallback)
+
+            self.assertEqual([c["resume_id"] for c in attempt1_calls], ["rev-deleted", None])
+            self.assertIn("TASK_KEEP_INVARIANT", attempt1_calls[1]["prompt"])
+            self.assertIn("PROJ_RULE_1", attempt1_calls[1]["prompt"])
+
+            # Resuming the resulting ledger must NOT retry rev-deleted again
+            new_ledgers = set((repo / ".orchestrator" / "runs").glob("*.json")) - before
+            self.assertEqual(len(new_ledgers), 1)
+            failed_ledger = next(iter(new_ledgers))
+            self.assertIsNone(
+                json.loads(failed_ledger.read_text(encoding="utf-8"))["meta"]["initial_reviewer_session_id"]
+            )
+
+            attempt2_calls: list[dict] = []
+
+            def succeed_fresh(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                attempt2_calls.append({"resume_id": resume_id, "prompt": prompt})
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-new")
+
+            self.assertEqual(
+                orchestrator.run_resume(ledger_path=failed_ledger, max_rounds=2, runner=succeed_fresh),
+                0,
+            )
+            self.assertEqual([c["resume_id"] for c in attempt2_calls], [None])
+
+        # 2. Spec loop: SessionNotFoundError on resume falls back to fresh review and adopts new session
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            spec_reviews: list[dict] = []
+
+            def spec_missing_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "spec":
+                    (cwd / "spec.md").write_text("# Spec\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-s")
+                spec_reviews.append({"resume_id": resume_id, "prompt": prompt})
+                if len(spec_reviews) == 1:
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-gone")
+                if resume_id == "rev-gone":
+                    raise adapters.SessionNotFoundError(agent.label(), role, resume_id, "no rollout found")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-fresh")
+
+            rc_spec = orchestrator.run_spec(
+                prompt="SPEC_GOAL_Z",
+                out_path=Path("spec.md"),
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=cwd,
+                project_text="SPEC_CTX_Z",
+                max_rounds=3,
+                runner=spec_missing_runner,
+            )
+            self.assertEqual(rc_spec, 0)
+            self.assertEqual([c["resume_id"] for c in spec_reviews], [None, "rev-gone", None])
+            self.assertIn("SPEC_GOAL_Z", spec_reviews[2]["prompt"])
+            self.assertIn("SPEC_CTX_Z", spec_reviews[2]["prompt"])
+
+        # 3. Mid-run invalidation: review-1 succeeds with rev-vanished, review-2 hits missing session
+        #    and fresh fallback fails -> resuming that ledger must start fresh (not retry rev-vanished).
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            mid_calls: list[str | None] = []
+
+            def vanish_mid_run(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-m")
+                mid_calls.append(resume_id)
+                if len(mid_calls) == 1:
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-vanished")
+                if resume_id == "rev-vanished":
+                    raise RuntimeError("codex exited 1 during review step: Error: no rollout found for thread rev-vanished")
+                raise RuntimeError("transient outage on fresh retry")
+
+            with self.assertRaises(RuntimeError):
+                orchestrator.run_code(
+                    prompt="TASK_MID",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=3,
+                    runner=vanish_mid_run,
+                )
+            self.assertEqual(mid_calls, [None, "rev-vanished", None])
+            mid_ledger = next((repo / ".orchestrator" / "runs").glob("*.json"))
+
+            resumed_ids: list[str | None] = []
+
+            def approve_fresh(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                resumed_ids.append(resume_id)
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-new")
+
+            self.assertEqual(
+                orchestrator.run_resume(ledger_path=mid_ledger, max_rounds=2, runner=approve_fresh),
+                0,
+            )
+            self.assertEqual(resumed_ids, [None])
+
+    def test_retained_ledger_refreshes_project_context_and_code_rereads_external_spec(self) -> None:
+        reject = {
+            "approved": False,
+            "summary": "Needs fix",
+            "blocking": [{"location": "a.py:1", "issue": "gap", "suggested_fix": "fix"}],
+            "non_blocking": [],
+        }
+        approve = {"approved": True, "summary": "Good", "blocking": [], "non_blocking": []}
+
+        # 1. Retained ledger scenario (A -> resume with B -> restore A -> resume original ledger):
+        #    first review on EVERY resumed run must resend the current project context even when it matches the ledger.
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp).resolve()
+            proj_file = cwd / "PROJECT.md"
+            proj_file.write_text("REQ_A\n", encoding="utf-8")
+
+            def init_spec_runner(agent, role, prompt, run_cwd, **kw):
+                if role == "spec":
+                    (cwd / "spec.md").write_text("# v1\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-1")
+
+            rc1 = orchestrator.run_spec(
+                prompt="Write spec",
+                out_path=Path("spec.md"),
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=cwd,
+                project_file=proj_file,
+                max_rounds=1,
+                runner=init_spec_runner,
+            )
+            self.assertEqual(rc1, 1)
+            orig_ledger = next((cwd / ".orchestrator" / "runs").glob("*.json"))
+            # Retain a copy outside .orchestrator/runs so resuming doesn't delete it
+            retained_ledger = cwd / "retained-a.json"
+            retained_ledger.write_text(orig_ledger.read_text(encoding="utf-8"), encoding="utf-8")
+
+            # Resume with REQ_B (stops at max_rounds=1)
+            proj_file.write_text("REQ_B\n", encoding="utf-8")
+            seen_b: list[str] = []
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=retained_ledger,
+                    max_rounds=1,
+                    runner=lambda agent, role, prompt, run_cwd, **kw: (
+                        seen_b.append(prompt)
+                        or adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-1")
+                    ),
+                ),
+                1,
+            )
+            self.assertIn("REQ_B", seen_b[0])
+
+            # Restore REQ_A and resume the original retained ledger -> MUST still send REQ_A!
+            proj_file.write_text("REQ_A\n", encoding="utf-8")
+            seen_a: list[str] = []
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=retained_ledger,
+                    max_rounds=1,
+                    runner=lambda agent, role, prompt, run_cwd, **kw: (
+                        seen_a.append(prompt)
+                        or adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-1")
+                    ),
+                ),
+                0,
+            )
+            self.assertEqual(len(seen_a), 1)
+            self.assertIn("REQ_A", seen_a[0])
+
+        # 2. Code loop with external --spec: resumed reviewer prompt reminds reviewer to reread the spec path
+        #    and also refreshes restored project context on resume.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            ext_spec = root / "external-spec.md"
+            ext_spec.write_text("# Spec v1\n", encoding="utf-8")
+            proj_file = repo / "PROJECT.md"
+            proj_file.write_text("CODE_REQ_A\n", encoding="utf-8")
+
+            run1_reviews: list[dict] = []
+
+            def run1(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="auth-c")
+                run1_reviews.append({"prompt": prompt, "resume_id": resume_id})
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-c")
+
+            rc1 = orchestrator.run_code(
+                prompt="Implement spec",
+                spec_path=ext_spec,
+                verify_cmd=None,
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=repo,
+                project_file=proj_file,
+                max_rounds=2,
+                runner=run1,
+            )
+            self.assertEqual(rc1, 1)
+            # Round 2 follow-up prompt in the same run reminds reviewer to reread external spec
+            self.assertEqual([r["resume_id"] for r in run1_reviews], [None, "rev-c"])
+            self.assertIn(str(ext_spec), run1_reviews[1]["prompt"])
+            self.assertIn("Re-read the specification", run1_reviews[1]["prompt"])
+            self.assertNotIn("CODE_REQ_A", run1_reviews[1]["prompt"])
+
+            # On resume (even with unchanged CODE_REQ_A), first resumed review gets both CODE_REQ_A and spec path
+            ledger = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            ext_spec.write_text("# Spec v2\n", encoding="utf-8")
+            run2_reviews: list[dict] = []
+
+            def run2(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                run2_reviews.append({"prompt": prompt, "resume_id": resume_id})
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-c")
+
+            rc2 = orchestrator.run_resume(ledger_path=ledger, max_rounds=2, runner=run2)
+            self.assertEqual(rc2, 0)
+            self.assertEqual([r["resume_id"] for r in run2_reviews], ["rev-c"])
+            self.assertIn("CODE_REQ_A", run2_reviews[0]["prompt"])
+            self.assertIn(str(ext_spec), run2_reviews[0]["prompt"])
+            self.assertIn("Re-read the specification", run2_reviews[0]["prompt"])
 
 
 if __name__ == "__main__":
