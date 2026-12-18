@@ -54,7 +54,7 @@ Run the command and inspect both the exit code and the saved ledger in `<dir>/.o
 
 | Exit | Ledger `status` | What to do |
 | :--- | :--- | :--- |
-| `0` | `approved` | Report completion: target file/diff summary and rounds taken (the approved run's new ledger and any local checkpoint passed directly to `resume` are removed automatically, along with `.orchestrator/runs/` when empty). |
+| `0` | `approved` | Report completion (target file/diff summary, rounds taken, and the saved run file path(s)). Do **not** delete the run file(s) automatically—ask the user if they want to delete them, and only remove the finished run file(s) (and `.orchestrator/runs/` / `.orchestrator/` if empty) after the user agrees. |
 | `1` | `max_rounds_exceeded` or `verify_failed` | Summarize the remaining blocking issues (or failing verify tail) from `[human-decision]` and present the printed `resume <ledger> --max-rounds <N>` command. Ask the user whether to rerun, raise `--max-rounds`, or swap `--fixer`/`--reviewer`. |
 | `2` | `usage_limit_exceeded` | Report the exhausted agent and `[usage-limit]` detail. Present the printed `resume <ledger> --author/--reviewer/--fixer <alt>` (or `review --reviewer <alt>`) command and ask the user before switching agents. |
 | `2` | `needs_human` | In non-TTY shells the orchestrator stops cleanly instead of hanging. Read the agent's questions from the output/ledger, ask the user in chat (remind them not to paste secrets—run login/auth commands separately), then rerun or resume once answered. |

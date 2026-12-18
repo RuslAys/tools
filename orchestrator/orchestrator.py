@@ -4,14 +4,24 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 from datetime import datetime, timezone
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import sys
-from typing import Any, Callable
+import tempfile
+import threading
+from typing import Any, Callable, Sequence
 import uuid
 
 from adapters import (
@@ -407,7 +417,15 @@ def _run_verify(cmd: str, cwd: Path, timeout_s: float) -> tuple[bool, str]:
 class RunLedger:
     """Persists step history to .orchestrator/runs/<id>.json after every turn."""
 
-    def __init__(self, cwd: Path, task_kind: str, label: str, meta: dict[str, Any]):
+    def __init__(
+        self,
+        cwd: Path,
+        task_kind: str,
+        label: str,
+        meta: dict[str, Any],
+        *,
+        parent_lineage: tuple[str | None, str] | None = None,
+    ):
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         run_id = uuid.uuid4().hex[:8]
         self.path = cwd / ".orchestrator" / "runs" / f"{ts}-{run_id}-{task_kind}-{_slugify(label)}.json"
@@ -419,6 +437,12 @@ class RunLedger:
             "meta": meta,
             "steps": [],
         }
+        self.last_digest: str | None = None
+        self.parent_lineage: tuple[str | None, str] | None = (
+            parent_lineage
+            if (parent_lineage is not None and _is_sha256_hex(parent_lineage[1]))
+            else None
+        )
 
     def record(self, step: dict[str, Any], *, flush: bool = True) -> None:
         self.data["steps"].append(step)
@@ -432,28 +456,1143 @@ class RunLedger:
             self.save()
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.data, indent=2) + "\n", encoding="utf-8")
+        encoded = (json.dumps(self.data, indent=2) + "\n").encode("utf-8")
+        _atomic_write_bytes(self.path, encoded)
+        self.last_digest = hashlib.sha256(encoded).hexdigest()
+        if self.parent_lineage is not None:
+            _record_lineage_edge(
+                self.path.parent,
+                parent_run_id=self.parent_lineage[0],
+                parent_digest=self.parent_lineage[1],
+                child_run_id=self.data["run_id"],
+                child_digest=_checkpoint_lineage_digest(self.data),
+            )
 
-    def cleanup(self, extra_ledger: Path | None = None) -> None:
+    def cleanup_targets(
+        self,
+        extra_ledger: Path | None = None,
+        *,
+        include_self: bool = True,
+        expected_identities: dict[Path, tuple[str | None, str | None]] | None = None,
+    ) -> list[Path]:
+        targets: list[Path] = []
+        seen: set[Path] = set()
+        candidates: list[Path | None] = [self.path if include_self else None, extra_ledger]
+        for path in candidates:
+            if path is None:
+                continue
+            resolved = path.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            if not (path.exists() or path.is_symlink()):
+                continue
+            if expected_identities is not None and path in expected_identities:
+                exp_rid, exp_dig = expected_identities[path]
+                matched, _ = _checkpoint_matches_identity(
+                    path, expected_run_id=exp_rid, expected_digest=exp_dig
+                )
+                if not matched:
+                    continue
+            targets.append(path)
+        return targets
+
+    def cleanup(
+        self,
+        extra_ledger: Path | None = None,
+        *,
+        targets: Sequence[Path] | None = None,
+        expected_identities: dict[Path, tuple[str | None, str | None]] | None = None,
+    ) -> list[Path]:
         runs_dir = self.path.parent
-        targets: list[Path] = [self.path]
-        if extra_ledger is not None:
-            targets.append(extra_ledger)
-        for path in targets:
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
+        to_delete = (
+            list(targets)
+            if targets is not None
+            else self.cleanup_targets(extra_ledger, expected_identities=expected_identities)
+        )
+        skipped: list[Path] = []
+        try:
+            for path in to_delete:
+                if expected_identities is not None and path in expected_identities:
+                    exp_rid, exp_dig = expected_identities[path]
+                    matched, _ = _checkpoint_matches_identity(
+                        path, expected_run_id=exp_rid, expected_digest=exp_dig
+                    )
+                    if not matched:
+                        skipped.append(path)
+                        _log(f"Warning: skipped deleting {path} because its contents changed.")
+                        continue
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+        finally:
+            _prune_lineage_store(runs_dir)
         for directory in (runs_dir, runs_dir.parent):
             try:
                 directory.rmdir()
             except OSError:
                 break
+        return skipped
+
+    def record_resumed_by(
+        self,
+        completion_ledger: Path | None,
+        *,
+        expected_run_id: str | None = None,
+        expected_digest: str | None = None,
+        verified_ancestors: Sequence[tuple[Path, str | None, str, str]] = (),
+    ) -> tuple[str | None, list[tuple[Path, str | None, str, str]]]:
+        """Record this run_id in `resumed_by` on the direct local checkpoint and verified ancestors.
+
+        Returns (updated_direct_file_digest, updated_verified_ancestors).
+        """
+        child_rid = self.data["run_id"]
+        updated_direct_digest = expected_digest
+        updated_ancestors: list[tuple[Path, str | None, str, str]] = []
+
+        def _append_forward_link(target: Path, payload: dict[str, Any], fallback_digest: str | None) -> str | None:
+            raw_list = payload.get("resumed_by")
+            resumed_by = [str(x) for x in raw_list if isinstance(x, str) and x.strip()] if isinstance(raw_list, list) else []
+            if child_rid in resumed_by:
+                return fallback_digest
+            resumed_by.append(child_rid)
+            payload["resumed_by"] = resumed_by
+            encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+            try:
+                _atomic_write_bytes(target, encoded)
+            except OSError:
+                return fallback_digest
+            return hashlib.sha256(encoded).hexdigest()
+
+        direct_resolved: Path | None = None
+        if completion_ledger is not None and completion_ledger != self.path:
+            matched, prior = _checkpoint_matches_identity(
+                completion_ledger,
+                expected_run_id=expected_run_id,
+                expected_digest=expected_digest,
+            )
+            if matched and prior is not None:
+                direct_resolved = completion_ledger.resolve()
+                updated_direct_digest = _append_forward_link(completion_ledger, prior, expected_digest)
+
+        for anc_path, anc_rid, anc_ldig, anc_fdig in verified_ancestors:
+            if anc_path == self.path or (
+                direct_resolved is not None and anc_path.resolve() == direct_resolved
+            ):
+                continue
+            matched, anc_data = _checkpoint_matches_identity(
+                anc_path, expected_run_id=anc_rid, expected_digest=anc_fdig
+            )
+            if not matched or anc_data is None:
+                continue
+            new_fdig = _append_forward_link(anc_path, anc_data, anc_fdig)
+            updated_ancestors.append((anc_path, anc_rid, anc_ldig, new_fdig or anc_fdig))
+
+        return updated_direct_digest, updated_ancestors
+
+    def mark_resumed_approved(
+        self,
+        completion_ledger: Path | None,
+        *,
+        expected_run_id: str | None = None,
+        expected_digest: str | None = None,
+        expected_lineage_digest: str | None = None,
+        verified_ancestors: Sequence[tuple[Path, str | None, str, str]] = (),
+        verified_ancestor_nodes: Sequence[tuple[str | None, str]] = (),
+    ) -> tuple[str | None, list[Path], list[Path], bool]:
+        """Atomically record approval on the verified local checkpoint, ancestors, and lineage store.
+
+        Returns (effective_direct_digest, retain_for_unwritable, unrecordable_checkpoints, completion_persisted).
+        """
+        finished_at = self.data.get("finished_at") or datetime.now(timezone.utc).strftime(
+            "%Y%m%dT%H%M%SZ"
+        )
+        unwritable_entries: list[tuple[Path, str | None, str, dict[str, Any]]] = []
+        effective_direct_digest: str | None = None
+        completed_nodes: list[tuple[str | None, str]] = []
+        seen_nodes: set[tuple[str | None, str]] = set()
+
+        def _add_completed_node(rid: str | None, ldig: str | None) -> None:
+            if not _is_sha256_hex(ldig):
+                return
+            key = (_normalize_run_id(rid), str(ldig))
+            if key not in seen_nodes:
+                seen_nodes.add(key)
+                completed_nodes.append(key)
+
+        def _write_approved(
+            target: Path, payload: dict[str, Any], target_rid: str | None, target_ldig: str
+        ) -> str | None:
+            updated = dict(payload)
+            updated["status"] = "approved"
+            updated["finished_at"] = finished_at
+            updated["completed_by_run_id"] = self.data["run_id"]
+            updated["completed_by_ledger"] = self.path.name
+            encoded = (json.dumps(updated, indent=2) + "\n").encode("utf-8")
+            try:
+                _atomic_write_bytes(target, encoded)
+            except OSError as exc:
+                _log(f"Warning: failed to update resumed checkpoint {target}: {exc}")
+                unwritable_entries.append((target, target_rid, target_ldig, payload))
+                return None
+            return hashlib.sha256(encoded).hexdigest()
+
+        direct_resolved: Path | None = None
+        if completion_ledger is not None and completion_ledger != self.path:
+            _add_completed_node(expected_run_id, expected_lineage_digest)
+            matched, prior = _checkpoint_matches_identity(
+                completion_ledger,
+                expected_run_id=expected_run_id,
+                expected_digest=expected_digest,
+            )
+            if matched and prior is not None:
+                direct_resolved = completion_ledger.resolve()
+                if prior.get("status") == "approved":
+                    effective_direct_digest = expected_digest
+                else:
+                    direct_ldig = (
+                        expected_lineage_digest
+                        if _is_sha256_hex(expected_lineage_digest)
+                        else _checkpoint_lineage_digest(prior)
+                    )
+                    written_digest = _write_approved(
+                        completion_ledger, prior, expected_run_id, str(direct_ldig)
+                    )
+                    effective_direct_digest = written_digest if written_digest is not None else expected_digest
+
+        for anc_path, anc_rid, anc_ldig, anc_fdig in verified_ancestors:
+            _add_completed_node(anc_rid, anc_ldig)
+            if anc_path == self.path or (
+                direct_resolved is not None and anc_path.resolve() == direct_resolved
+            ):
+                continue
+            matched, anc_data = _checkpoint_matches_identity(
+                anc_path, expected_run_id=anc_rid, expected_digest=anc_fdig
+            )
+            if not matched or anc_data is None:
+                continue
+            if anc_data.get("status") == "approved":
+                continue
+            _write_approved(anc_path, anc_data, anc_rid, anc_ldig)
+
+        for anc_rid, anc_ldig in verified_ancestor_nodes:
+            _add_completed_node(anc_rid, anc_ldig)
+
+        completion_persisted = True
+        if completed_nodes:
+            completion_persisted = _record_lineage_completions(
+                self.path.parent,
+                completed_nodes,
+                completed_by_run_id=self.data["run_id"],
+                completed_by_ledger=self.path.name,
+                finished_at=finished_at,
+            )
+
+        retain_for_unwritable: list[Path] = []
+        unrecordable: list[Path] = []
+        if unwritable_entries and not completion_persisted:
+            for u_path, u_rid, u_ldig, u_data in unwritable_entries:
+                u_meta = u_data.get("meta") if isinstance(u_data.get("meta"), dict) else {}
+                verifiable = _find_approved_descendant(
+                    self.path.parent,
+                    u_path,
+                    u_rid,
+                    u_ldig,
+                    resumed_by=list(_normalized_resumed_by(u_data)),
+                    task=u_data.get("task"),
+                    meta=u_meta,
+                )
+                if verifiable:
+                    retain_for_unwritable.append(u_path)
+                else:
+                    unrecordable.append(u_path)
+
+        return effective_direct_digest, retain_for_unwritable, unrecordable, completion_persisted
 
 
 def _log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+_MUTABLE_LEDGER_FIELDS = frozenset(
+    {"status", "finished_at", "resumed_by", "completed_by_run_id", "completed_by_ledger"}
+)
+LINEAGE_STORE_NAME = ".lineage"
+_LINEAGE_THREAD_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _lineage_lock(runs_dir: Path, *, create_dir: bool = False):
+    """Serialize cross-process and cross-thread mutations/pruning on runs_dir/.lineage.
+
+    Raises OSError if the cross-process lock cannot be acquired on POSIX systems.
+    """
+    with _LINEAGE_THREAD_LOCK:
+        if create_dir:
+            runs_dir.mkdir(parents=True, exist_ok=True)
+        if fcntl is None:
+            yield
+            return
+        fd: int | None = None
+        try:
+            while True:
+                if create_dir:
+                    runs_dir.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(runs_dir), os.O_RDONLY)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    st_fd = os.fstat(fd)
+                    st_path = os.stat(str(runs_dir))
+                except FileNotFoundError:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    os.close(fd)
+                    fd = None
+                    if create_dir:
+                        continue
+                    raise
+                if (st_fd.st_dev, st_fd.st_ino) == (st_path.st_dev, st_path.st_ino):
+                    break
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(fd)
+                fd = None
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def _normalize_run_id(value: Any) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _normalized_resumed_by(data: dict[str, Any]) -> set[str]:
+    raw = data.get("resumed_by")
+    if not isinstance(raw, list):
+        return set()
+    return {x for x in raw if isinstance(x, str) and x.strip()}
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Atomically write bytes to target via a sibling temp file + os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    orig_mode: int | None = None
+    try:
+        st = target.lstat()
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise PermissionError(f"Refusing to overwrite symlink: {target}")
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Refusing to overwrite non-regular file: {target}")
+        orig_mode = stat.S_IMODE(st.st_mode)
+        if not (orig_mode & 0o222) or not os.access(target, os.W_OK):
+            raise PermissionError(f"Target file is read-only: {target}")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if orig_mode is not None:
+            try:
+                os.chmod(tmp_path, orig_mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _checkpoint_lineage_digest(data: dict[str, Any]) -> str:
+    """Stable SHA-256 digest of a checkpoint excluding mutable orchestration-tracking fields."""
+    stable = {k: v for k, v in data.items() if k not in _MUTABLE_LEDGER_FIELDS}
+    canonical = json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _load_lineage_store(runs_dir: Path, *, strict: bool = False) -> dict[str, Any]:
+    """Load the orchestrator-managed lineage/completion store from runs_dir/.lineage.
+
+    When strict=True, an empty store is initialized only when the file is absent;
+    any symlink, non-regular file (e.g. FIFO/named pipe), read error, or parse/schema
+    error raises OSError or ValueError so callers abort instead of proceeding or overwriting.
+    """
+    empty: dict[str, Any] = {"version": 1, "edges": [], "completed": []}
+    store_path = runs_dir / LINEAGE_STORE_NAME
+    try:
+        st = store_path.lstat()
+    except FileNotFoundError:
+        return empty
+    except OSError:
+        if strict:
+            raise
+        return empty
+    if stat.S_ISLNK(st.st_mode):
+        if strict:
+            raise PermissionError(f"Refusing to read symlink lineage store: {store_path}")
+        return empty
+    if not stat.S_ISREG(st.st_mode):
+        if strict:
+            raise ValueError(f"Lineage store is not a regular file: {store_path}")
+        return empty
+
+    try:
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(str(store_path), open_flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                if strict:
+                    raise ValueError(f"Lineage store is not a regular file: {store_path}")
+                return empty
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                raw_bytes = f.read()
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    except FileNotFoundError:
+        return empty
+    except OSError:
+        if strict:
+            raise
+        return empty
+
+    try:
+        raw = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        if strict:
+            raise ValueError(f"Invalid lineage store JSON in {store_path}: {exc}") from exc
+        return empty
+    if not isinstance(raw, dict):
+        if strict:
+            raise ValueError(f"Malformed lineage store structure in {store_path}")
+        return empty
+
+    raw_edges = raw.get("edges")
+    if strict and not isinstance(raw_edges, list):
+        raise ValueError(f"Malformed lineage store edges in {store_path}")
+    raw_completed = raw.get("completed")
+    if strict and not isinstance(raw_completed, list):
+        raise ValueError(f"Malformed lineage store completed entries in {store_path}")
+
+    edges: list[dict[str, Any]] = []
+    seen_edges: set[tuple[str | None, str, str, str]] = set()
+    if isinstance(raw_edges, list):
+        for item in raw_edges:
+            if not isinstance(item, dict):
+                if strict:
+                    raise ValueError(f"Malformed lineage store edge entry in {store_path}")
+                continue
+            p_dig = item.get("parent_digest")
+            c_rid = _normalize_run_id(item.get("child_run_id"))
+            c_dig = item.get("child_digest")
+            raw_p_rid = item.get("parent_run_id")
+            p_rid = _normalize_run_id(raw_p_rid)
+            p_rid_invalid = ("parent_run_id" not in item) or (raw_p_rid is not None and p_rid is None)
+            if p_rid_invalid or not (_is_sha256_hex(p_dig) and c_rid is not None and _is_sha256_hex(c_dig)):
+                if strict:
+                    raise ValueError(f"Malformed lineage store edge entry in {store_path}")
+                continue
+            key = (p_rid, p_dig, c_rid, c_dig)
+            if key in seen_edges:
+                continue
+            seen_edges.add(key)
+            edges.append(
+                {
+                    "parent_run_id": p_rid,
+                    "parent_digest": p_dig,
+                    "child_run_id": c_rid,
+                    "child_digest": c_dig,
+                }
+            )
+
+    completed: list[dict[str, Any]] = []
+    seen_completed: set[tuple[str | None, str]] = set()
+    if isinstance(raw_completed, list):
+        for item in raw_completed:
+            if not isinstance(item, dict):
+                if strict:
+                    raise ValueError(f"Malformed lineage store completed entry in {store_path}")
+                continue
+            dig = item.get("digest")
+            by_rid = _normalize_run_id(item.get("completed_by_run_id"))
+            raw_rid = item.get("run_id")
+            rid = _normalize_run_id(raw_rid)
+            rid_invalid = ("run_id" not in item) or (raw_rid is not None and rid is None)
+            if rid_invalid or not (_is_sha256_hex(dig) and by_rid is not None):
+                if strict:
+                    raise ValueError(f"Malformed lineage store completed entry in {store_path}")
+                continue
+            key = (rid, dig)
+            if key in seen_completed:
+                continue
+            seen_completed.add(key)
+            entry: dict[str, Any] = {
+                "run_id": rid,
+                "digest": dig,
+                "completed_by_run_id": by_rid,
+            }
+            if isinstance(item.get("completed_by_ledger"), str):
+                entry["completed_by_ledger"] = item["completed_by_ledger"]
+            if isinstance(item.get("finished_at"), str):
+                entry["finished_at"] = item["finished_at"]
+            completed.append(entry)
+
+    return {"version": 1, "edges": edges, "completed": completed}
+
+
+def _save_lineage_store(runs_dir: Path, store: dict[str, Any]) -> bool:
+    store_path = runs_dir / LINEAGE_STORE_NAME
+    encoded = (json.dumps(store, indent=2) + "\n").encode("utf-8")
+    try:
+        _atomic_write_bytes(store_path, encoded)
+    except OSError as exc:
+        _log(f"Warning: failed to update lineage store {store_path}: {exc}")
+        return False
+    return True
+
+
+def _record_lineage_edge(
+    runs_dir: Path,
+    *,
+    parent_run_id: str | None,
+    parent_digest: str,
+    child_run_id: str,
+    child_digest: str,
+) -> bool:
+    if not (_is_sha256_hex(parent_digest) and _is_sha256_hex(child_digest)):
+        return False
+    p_rid = _normalize_run_id(parent_run_id)
+    c_rid = _normalize_run_id(child_run_id)
+    if c_rid is None:
+        return False
+    try:
+        with _lineage_lock(runs_dir, create_dir=True):
+            store = _load_lineage_store(runs_dir, strict=True)
+            updated = False
+            for edge in store["edges"]:
+                if (
+                    edge["parent_run_id"] == p_rid
+                    and edge["parent_digest"] == parent_digest
+                    and edge["child_run_id"] == c_rid
+                ):
+                    if edge["child_digest"] == child_digest:
+                        return True
+                    edge["child_digest"] = child_digest
+                    updated = True
+                    break
+            if not updated:
+                store["edges"].append(
+                    {
+                        "parent_run_id": p_rid,
+                        "parent_digest": parent_digest,
+                        "child_run_id": c_rid,
+                        "child_digest": child_digest,
+                    }
+                )
+            return _save_lineage_store(runs_dir, store)
+    except (OSError, ValueError) as exc:
+        _log(f"Warning: failed to update lineage store {runs_dir / LINEAGE_STORE_NAME}: {exc}")
+        return False
+
+
+def _record_lineage_completions(
+    runs_dir: Path,
+    targets: Sequence[tuple[str | None, str]],
+    *,
+    completed_by_run_id: str,
+    completed_by_ledger: str,
+    finished_at: str,
+) -> bool:
+    by_rid = _normalize_run_id(completed_by_run_id)
+    if by_rid is None:
+        return False
+    try:
+        with _lineage_lock(runs_dir, create_dir=True):
+            store = _load_lineage_store(runs_dir, strict=True)
+            existing = {(e["run_id"], e["digest"]): e for e in store["completed"]}
+            changed = False
+            for rid, dig in targets:
+                if not _is_sha256_hex(dig):
+                    continue
+                key = (_normalize_run_id(rid), dig)
+                if key not in existing:
+                    entry = {
+                        "run_id": key[0],
+                        "digest": dig,
+                        "completed_by_run_id": by_rid,
+                        "completed_by_ledger": completed_by_ledger,
+                        "finished_at": finished_at,
+                    }
+                    store["completed"].append(entry)
+                    existing[key] = entry
+                    changed = True
+            if not changed and (runs_dir / LINEAGE_STORE_NAME).is_file():
+                return True
+            return _save_lineage_store(runs_dir, store)
+    except (OSError, ValueError) as exc:
+        _log(f"Warning: failed to update lineage store {runs_dir / LINEAGE_STORE_NAME}: {exc}")
+        return False
+
+
+def _scan_local_ledgers_checked(
+    runs_dir: Path,
+) -> tuple[list[tuple[Path, dict[str, Any], str | None, str, str]], bool]:
+    """Return (ledgers, scan_complete) for valid non-symlink .json ledgers in runs_dir.
+
+    `scan_complete` is False if listing runs_dir or reading any non-symlink .json file
+    fails with OSError (for example, a temporarily unreadable checkpoint).
+    """
+    if not runs_dir.is_dir():
+        return [], True
+    found: list[tuple[Path, dict[str, Any], str | None, str, str]] = []
+    scan_complete = True
+    try:
+        candidates = list(runs_dir.glob("*.json"))
+    except OSError:
+        return [], False
+    for candidate in candidates:
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            raw_bytes = candidate.read_bytes()
+        except OSError:
+            scan_complete = False
+            continue
+        try:
+            cand_data = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(cand_data, dict):
+            continue
+        found.append(
+            (
+                candidate.resolve(),
+                cand_data,
+                _normalize_run_id(cand_data.get("run_id")),
+                _checkpoint_lineage_digest(cand_data),
+                hashlib.sha256(raw_bytes).hexdigest(),
+            )
+        )
+    return found, scan_complete
+
+
+def _scan_local_ledgers(
+    runs_dir: Path,
+) -> list[tuple[Path, dict[str, Any], str | None, str, str]]:
+    """Return (resolved_path, data, run_id, lineage_digest, file_digest) for valid local ledgers."""
+    found, _ = _scan_local_ledgers_checked(runs_dir)
+    return found
+
+
+def _prune_lineage_store(runs_dir: Path) -> None:
+    """Prune lineage entries no longer relevant to any surviving local checkpoint in runs_dir."""
+    if not runs_dir.is_dir():
+        return
+    try:
+        with _lineage_lock(runs_dir, create_dir=False):
+            store_path = runs_dir / LINEAGE_STORE_NAME
+            try:
+                st = store_path.lstat()
+            except OSError:
+                return
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return
+            mode = stat.S_IMODE(st.st_mode)
+            if not (mode & 0o222) or not os.access(store_path, os.W_OK):
+                return
+            scanned, scan_complete = _scan_local_ledgers_checked(runs_dir)
+            if not scan_complete:
+                return
+            store = _load_lineage_store(runs_dir, strict=True)
+            surviving_nodes: set[tuple[str | None, str]] = {
+                (rid, ldig) for _, _, rid, ldig, _ in scanned
+            }
+            if not surviving_nodes:
+                try:
+                    store_path.unlink()
+                except OSError:
+                    pass
+                return
+
+            kept_completed = [
+                e for e in store["completed"] if (e["run_id"], e["digest"]) in surviving_nodes
+            ]
+
+            fwd: dict[tuple[str | None, str], list[tuple[str | None, str]]] = {}
+            rev: dict[tuple[str | None, str], list[tuple[str | None, str]]] = {}
+            for edge in store["edges"]:
+                u = (edge["parent_run_id"], edge["parent_digest"])
+                v = (edge["child_run_id"], edge["child_digest"])
+                fwd.setdefault(u, []).append(v)
+                rev.setdefault(v, []).append(u)
+
+            forward_reachable: set[tuple[str | None, str]] = set(surviving_nodes)
+            q = list(surviving_nodes)
+            while q:
+                cur = q.pop(0)
+                for nxt in fwd.get(cur, ()):
+                    if nxt not in forward_reachable:
+                        forward_reachable.add(nxt)
+                        q.append(nxt)
+
+            backward_reachable: set[tuple[str | None, str]] = set(surviving_nodes)
+            q = list(surviving_nodes)
+            while q:
+                cur = q.pop(0)
+                for prev in rev.get(cur, ()):
+                    if prev not in backward_reachable:
+                        backward_reachable.add(prev)
+                        q.append(prev)
+
+            kept_edges = [
+                edge
+                for edge in store["edges"]
+                if (edge["parent_run_id"], edge["parent_digest"]) in forward_reachable
+                and (edge["child_run_id"], edge["child_digest"]) in backward_reachable
+            ]
+
+            if not kept_completed and not kept_edges:
+                try:
+                    store_path.unlink()
+                except OSError:
+                    pass
+                return
+
+            if len(kept_completed) != len(store["completed"]) or len(kept_edges) != len(store["edges"]):
+                _save_lineage_store(
+                    runs_dir, {"version": 1, "edges": kept_edges, "completed": kept_completed}
+                )
+    except (OSError, ValueError):
+        return
+
+
+def _checkpoint_matches_identity(
+    path: Path,
+    *,
+    expected_run_id: str | None,
+    expected_digest: str | None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Verify a non-symlink ledger file matches its expected run_id and/or SHA-256 file digest."""
+    if path.is_symlink() or not path.is_file():
+        return False, None
+    try:
+        raw_bytes = path.read_bytes()
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False, None
+    if not isinstance(data, dict):
+        return False, None
+    actual_digest = hashlib.sha256(raw_bytes).hexdigest()
+    actual_rid = data.get("run_id")
+    if expected_run_id is not None:
+        if actual_rid != expected_run_id:
+            return False, None
+        if expected_digest is not None and actual_digest != expected_digest:
+            return False, None
+        return True, data
+    if expected_digest is not None:
+        if actual_rid is not None or actual_digest != expected_digest:
+            return False, None
+        return True, data
+    return False, None
+
+
+def _same_workflow_lineage(
+    child_task: Any, child_meta: Any, parent_data: dict[str, Any]
+) -> bool:
+    if parent_data.get("task") != child_task:
+        return False
+    parent_meta = parent_data.get("meta")
+    if not isinstance(child_meta, dict) or not isinstance(parent_meta, dict):
+        return False
+    try:
+        child_cwd = Path(str(child_meta.get("cwd", ""))).expanduser().resolve()
+        parent_cwd = Path(str(parent_meta.get("cwd", ""))).expanduser().resolve()
+    except (OSError, ValueError):
+        return False
+    if child_cwd != parent_cwd:
+        return False
+    if parent_meta.get("prompt") != child_meta.get("prompt"):
+        return False
+    if child_task == "spec" and parent_meta.get("out") != child_meta.get("out"):
+        return False
+    if child_task == "code" and parent_meta.get("spec") != child_meta.get("spec"):
+        return False
+    return True
+
+
+def _build_verified_lineage_graph(
+    store: dict[str, Any],
+    nodes: dict[tuple[str | None, str], dict[str, Any]],
+) -> tuple[
+    dict[tuple[str | None, str], set[tuple[str | None, str]]],
+    dict[tuple[str | None, str], set[tuple[str | None, str]]],
+]:
+    """Build directed verified (parent -> child) and (child -> parent) adjacency maps.
+
+    Every edge requires orchestrator-recorded forward evidence: either an entry in the
+    orchestrator-managed lineage store (.lineage) or a direct mutual link where the child's
+    own run_id appears in the parent's `resumed_by` list and the child links to the parent's
+    exact (run_id, lineage_digest) with matching workflow lineage.
+    """
+    forward_adj: dict[tuple[str | None, str], set[tuple[str | None, str]]] = {}
+    reverse_adj: dict[tuple[str | None, str], set[tuple[str | None, str]]] = {}
+    recorded_child_digests: dict[tuple[tuple[str | None, str], str], set[str]] = {}
+
+    def _add_edge(parent: tuple[str | None, str], child: tuple[str | None, str]) -> None:
+        if parent == child:
+            return
+        forward_adj.setdefault(parent, set()).add(child)
+        reverse_adj.setdefault(child, set()).add(parent)
+
+    for edge in store["edges"]:
+        p_node = (edge["parent_run_id"], edge["parent_digest"])
+        c_node = (edge["child_run_id"], edge["child_digest"])
+        recorded_child_digests.setdefault((p_node, edge["child_run_id"]), set()).add(
+            edge["child_digest"]
+        )
+        if p_node in nodes and c_node in nodes:
+            if not _same_workflow_lineage(
+                nodes[c_node].get("task"), nodes[c_node].get("meta"), nodes[p_node]
+            ):
+                continue
+        _add_edge(p_node, c_node)
+
+    rids_on_disk = {rid for rid, _ in nodes if rid is not None}
+
+    def _parse_link(item: Any) -> tuple[str | None, str] | None:
+        if not isinstance(item, dict):
+            return None
+        dig = item.get("digest")
+        if not _is_sha256_hex(dig):
+            return None
+        return (_normalize_run_id(item.get("run_id")), dig)
+
+    def _can_link_in_ledger(
+        p_node: tuple[str | None, str],
+        c_node: tuple[str | None, str],
+        c_data: dict[str, Any],
+    ) -> bool:
+        c_rid, c_ldig = c_node
+        if c_rid is None or p_node == c_node or p_node not in nodes:
+            return False
+        p_data = nodes[p_node]
+        if c_rid not in _normalized_resumed_by(p_data):
+            return False
+        recorded = recorded_child_digests.get((p_node, c_rid))
+        if recorded is not None and c_ldig not in recorded:
+            return False
+        return _same_workflow_lineage(c_data.get("task"), c_data.get("meta"), p_data)
+
+    for c_node, c_data in nodes.items():
+        c_rid, _ = c_node
+        if c_rid is None:
+            continue
+        c_meta = c_data.get("meta")
+        if not isinstance(c_meta, dict):
+            continue
+        rf_node = _parse_link(c_meta.get("resumed_from"))
+        if rf_node is not None and rf_node in nodes:
+            if _can_link_in_ledger(rf_node, c_node, c_data):
+                _add_edge(rf_node, c_node)
+            continue
+
+        # Missing-intermediate fallback (when .lineage is absent and direct parent was deleted):
+        # never bypass a parent or intermediate whose run_id still exists on disk.
+        if rf_node is None or (rf_node[0] is not None and rf_node[0] in rids_on_disk):
+            continue
+        raw_chain = c_meta.get("resumed_chain")
+        if not isinstance(raw_chain, list):
+            continue
+        for raw_link in raw_chain:
+            link_node = _parse_link(raw_link)
+            if link_node is None:
+                break
+            if link_node in nodes:
+                if _can_link_in_ledger(link_node, c_node, c_data):
+                    _add_edge(link_node, c_node)
+                break
+            if link_node[0] is not None and link_node[0] in rids_on_disk:
+                # Existing sibling with a mismatched digest breaks the chain.
+                break
+
+    return forward_adj, reverse_adj
+
+
+def _resolve_verified_ancestors(
+    runs_dir: Path,
+    start_path: Path,
+    start_data: dict[str, Any],
+    *,
+    lineage_store: dict[str, Any] | None = None,
+) -> tuple[list[tuple[Path, str | None, str, str]], list[tuple[str | None, str]]]:
+    """Find verified local ancestor checkpoints in runs_dir.
+
+    Returns:
+      - surviving_ancestors: (resolved_path, run_id, lineage_digest, file_digest) for files on disk
+      - all_ancestor_nodes: (run_id, lineage_digest) for all verified ancestors (including missing intermediates)
+    """
+    if not runs_dir.is_dir():
+        return [], []
+    start_resolved = start_path.resolve()
+    start_rid = _normalize_run_id(start_data.get("run_id"))
+    start_ldig = _checkpoint_lineage_digest(start_data)
+    start_node = (start_rid, start_ldig)
+
+    store = lineage_store if lineage_store is not None else _load_lineage_store(runs_dir)
+    nodes: dict[tuple[str | None, str], dict[str, Any]] = {start_node: start_data}
+    files_by_node: dict[tuple[str | None, str], list[tuple[Path, str | None, str, str]]] = {}
+
+    for cand_path, cand_data, cand_rid, cand_ldig, cand_fdig in _scan_local_ledgers(runs_dir):
+        if cand_path == start_resolved:
+            continue
+        c_node = (cand_rid, cand_ldig)
+        nodes.setdefault(c_node, cand_data)
+        files_by_node.setdefault(c_node, []).append((cand_path, cand_rid, cand_ldig, cand_fdig))
+
+    _, reverse_adj = _build_verified_lineage_graph(store, nodes)
+
+    visited: set[tuple[str | None, str]] = {start_node}
+    queue: list[tuple[str | None, str]] = [start_node]
+    surviving_ancestors: list[tuple[Path, str | None, str, str]] = []
+    all_ancestor_nodes: list[tuple[str | None, str]] = []
+    seen_paths: set[Path] = {start_resolved}
+
+    while queue:
+        curr = queue.pop(0)
+        for parent in reverse_adj.get(curr, ()):
+            if parent in visited:
+                continue
+            visited.add(parent)
+            if parent in nodes and not _same_workflow_lineage(
+                start_data.get("task"), start_data.get("meta"), nodes[parent]
+            ):
+                continue
+            all_ancestor_nodes.append(parent)
+            for cand_path, cand_rid, cand_ldig, cand_fdig in files_by_node.get(parent, ()):
+                if cand_path in seen_paths:
+                    continue
+                seen_paths.add(cand_path)
+                surviving_ancestors.append((cand_path, cand_rid, cand_ldig, cand_fdig))
+            queue.append(parent)
+
+    return surviving_ancestors, all_ancestor_nodes
+
+
+def _stream_is_tty(stream: Any) -> bool:
+    try:
+        return bool(stream and stream.isatty())
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _is_interactive_stdin() -> bool:
+    try:
+        if not _stream_is_tty(sys.stdin):
+            return False
+        if hasattr(os, "tcgetpgrp") and hasattr(os, "getpgrp"):
+            return os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
+        return True
+    except (AttributeError, ValueError, OSError):
+        return False
+
+
+def _interactive_output_stream() -> Any | None:
+    if _stream_is_tty(sys.stderr):
+        return sys.stderr
+    if _stream_is_tty(sys.stdout):
+        return sys.stdout
+    return None
+
+
+def _find_approved_descendant(
+    runs_dir: Path,
+    target_path: Path,
+    run_id: str | None,
+    lineage_digest: str,
+    *,
+    resumed_by: Sequence[str],
+    task: Any,
+    meta: dict[str, Any],
+    lineage_store: dict[str, Any] | None = None,
+) -> str | None:
+    """Return the run_id of an approved run with a verified lineage path from (run_id, lineage_digest)."""
+    if not _is_sha256_hex(lineage_digest) or not runs_dir.is_dir():
+        return None
+    target_rid = _normalize_run_id(run_id)
+    target_node = (target_rid, lineage_digest)
+    store = lineage_store if lineage_store is not None else _load_lineage_store(runs_dir)
+
+    completed_by_node: dict[tuple[str | None, str], str] = {
+        (entry["run_id"], entry["digest"]): entry["completed_by_run_id"]
+        for entry in store["completed"]
+    }
+    if target_node in completed_by_node:
+        return completed_by_node[target_node]
+
+    target_resolved = target_path.resolve()
+    target_stub: dict[str, Any] = {
+        "run_id": target_rid,
+        "task": task,
+        "meta": meta,
+        "resumed_by": list(resumed_by),
+    }
+    nodes: dict[tuple[str | None, str], dict[str, Any]] = {target_node: target_stub}
+    approved_label_by_node: dict[tuple[str | None, str], str] = {}
+
+    for cand_path, cand_data, cand_rid, cand_ldig, _ in _scan_local_ledgers(runs_dir):
+        if cand_path == target_resolved:
+            continue
+        c_node = (cand_rid, cand_ldig)
+        nodes.setdefault(c_node, cand_data)
+        if cand_data.get("status") == "approved":
+            approved_label_by_node.setdefault(c_node, str(cand_rid or cand_path.name))
+
+    forward_adj, _ = _build_verified_lineage_graph(store, nodes)
+
+    visited: set[tuple[str | None, str]] = {target_node}
+    queue: list[tuple[str | None, str]] = [target_node]
+    while queue:
+        curr = queue.pop(0)
+        for nxt in forward_adj.get(curr, ()):
+            if nxt in visited:
+                continue
+            visited.add(nxt)
+            if nxt in nodes and not _same_workflow_lineage(
+                nodes[nxt].get("task"), nodes[nxt].get("meta"), target_stub
+            ):
+                continue
+            if nxt in completed_by_node:
+                return completed_by_node[nxt]
+            if nxt in approved_label_by_node:
+                return approved_label_by_node[nxt]
+            queue.append(nxt)
+
+    return None
+
+
+def _finish_approved_run(
+    ledger: RunLedger,
+    *,
+    resumed_ledger: Path | None,
+    input_fn: Callable[[str], str] | None,
+    expected_identities: dict[Path, tuple[str | None, str | None]] | None = None,
+    retain_for_unwritable: Sequence[Path] = (),
+    unrecordable_checkpoints: Sequence[Path] = (),
+) -> None:
+    """Keep approved run files by default, suggest deleting them, and delete only on agreement."""
+    _log("Done.")
+    if unrecordable_checkpoints:
+        paths_str = ", ".join(str(p) for p in unrecordable_checkpoints)
+        _log(
+            f"Warning: could not record completion for unwritable checkpoint(s): "
+            f"{paths_str}; resuming them may re-run this workflow."
+        )
+    if retain_for_unwritable:
+        paths_str = ", ".join(str(p) for p in retain_for_unwritable)
+        _log(
+            f"Retaining {ledger.path} to preserve completion record for unwritable checkpoint(s): "
+            f"{paths_str}"
+        )
+        return
+    targets = ledger.cleanup_targets(
+        resumed_ledger,
+        include_self=True,
+        expected_identities=expected_identities,
+    )
+    if not targets:
+        return
+    _log("Saved run file(s):")
+    for path in targets:
+        _log(f"  {path}")
+
+    prompt_text = "Delete finished run file(s)? [y/N]: "
+    out_stream: Any = sys.stderr
+    if input_fn is None:
+        out_stream = _interactive_output_stream() if _is_interactive_stdin() else None
+        if out_stream is None:
+            rm_cmd = shlex.join(["rm", "--", *(str(p) for p in targets)])
+            _log(f"Suggested cleanup (if no longer needed): {rm_cmd}")
+            return
+        try:
+            if out_stream is not sys.stderr:
+                out_stream.write("Saved run file(s):\n")
+                for path in targets:
+                    out_stream.write(f"  {path}\n")
+            out_stream.write(prompt_text)
+            out_stream.flush()
+            raw_line = sys.stdin.readline()
+        except (EOFError, KeyboardInterrupt, OSError, ValueError):
+            try:
+                out_stream.write("\n")
+                out_stream.flush()
+            except OSError:
+                pass
+            answer = ""
+        else:
+            if not raw_line:
+                try:
+                    out_stream.write("\n")
+                    out_stream.flush()
+                except OSError:
+                    pass
+                answer = ""
+            else:
+                answer = raw_line.strip().lower()
+    else:
+        try:
+            answer = input_fn(prompt_text).strip().lower()
+        except (EOFError, KeyboardInterrupt, StopIteration):
+            answer = ""
+
+    if answer in ("y", "yes"):
+        try:
+            skipped = ledger.cleanup(targets=targets, expected_identities=expected_identities)
+        except OSError as exc:
+            msg = f"Warning: failed to delete run file(s): {exc}"
+        else:
+            if not skipped:
+                msg = "Deleted run file(s)."
+            elif len(skipped) == len(targets):
+                msg = "No run file(s) deleted."
+            else:
+                msg = "Deleted unchanged run file(s)."
+    else:
+        msg = "Kept run file(s)."
+    _log(msg)
+    if out_stream is not sys.stderr:
+        try:
+            out_stream.write(f"{msg}\n")
+            out_stream.flush()
+        except OSError:
+            pass
 
 
 def _format_feedback(verdict: dict[str, Any]) -> str:
@@ -685,7 +1824,7 @@ def _prompt_human(
     _log("  (Do not paste secrets/tokens here; complete any auth/login in another shell and confirm.)")
 
     if input_fn is None:
-        if not sys.stdin.isatty():
+        if not _is_interactive_stdin():
             return None, None
         reader = input
     else:
@@ -1102,6 +2241,12 @@ def run_spec(
     initial_decisions: list[str] | None = None,
     initial_has_private_replies: bool = False,
     resumed_ledger: Path | None = None,
+    completion_ledger: Path | None = None,
+    resumed_ledger_run_id: str | None = None,
+    resumed_ledger_digest: str | None = None,
+    resumed_ledger_lineage_digest: str | None = None,
+    verified_ancestors: tuple[tuple[Path, str | None, str, str], ...] = (),
+    verified_ancestor_nodes: tuple[tuple[str | None, str], ...] = (),
 ) -> int:
     active_runner = runner or run_agent
     out_path = out_path.expanduser()
@@ -1126,6 +2271,16 @@ def run_spec(
     effective_strict_session_id = strict_session_id or (
         effective_initial_fixer_session if strict_initial_session else None
     )
+
+    spec_chain_nodes: list[tuple[str | None, str]] = []
+    if completion_ledger is not None and resumed_ledger_lineage_digest is not None:
+        spec_chain_nodes.append((resumed_ledger_run_id, resumed_ledger_lineage_digest))
+    for anc_rid, anc_ldig in verified_ancestor_nodes or tuple(
+        (rid, ldig) for _, rid, ldig, _ in verified_ancestors
+    ):
+        node = (anc_rid, anc_ldig)
+        if node not in spec_chain_nodes:
+            spec_chain_nodes.append(node)
 
     ledger = RunLedger(
         cwd,
@@ -1157,8 +2312,25 @@ def run_spec(
             "approved_decisions": list(user_decisions),
             "has_private_replies": initial_has_private_replies,
             "pending_fixer_context": initial_pending_fixer_context,
+            "resumed_from": (
+                {"run_id": resumed_ledger_run_id, "digest": resumed_ledger_lineage_digest}
+                if completion_ledger is not None and resumed_ledger_lineage_digest is not None
+                else None
+            ),
+            "resumed_chain": [
+                {"run_id": n_rid, "digest": n_dig} for n_rid, n_dig in spec_chain_nodes
+            ],
         },
+        parent_lineage=(
+            (resumed_ledger_run_id, resumed_ledger_lineage_digest)
+            if completion_ledger is not None and resumed_ledger_lineage_digest is not None
+            else None
+        ),
     )
+
+    active_direct_digest = resumed_ledger_digest
+    active_ancestors: list[tuple[Path, str | None, str, str]] = list(verified_ancestors)
+    target_completion = completion_ledger if completion_ledger is not None else resumed_ledger
 
     current_step = "fix-resume" if initial_pending_fixer_turn is not None else ("review-1" if skip_author else "author")
     current_agent = fixer if initial_pending_fixer_turn is not None else (reviewer if skip_author else author)
@@ -1172,6 +2344,14 @@ def run_spec(
         if skip_author:
             if not dry_run and not resolved_out.exists():
                 raise FileNotFoundError(f"Spec file not found for resumed review: {resolved_out}")
+        if not dry_run and target_completion is not None:
+            active_direct_digest, active_ancestors = ledger.record_resumed_by(
+                target_completion,
+                expected_run_id=resumed_ledger_run_id,
+                expected_digest=active_direct_digest,
+                verified_ancestors=active_ancestors,
+            )
+        if skip_author:
             if initial_pending_fixer_turn is not None:
                 _log(f"[fixer:{fixer.label()}] Resuming pending spec revision")
                 fixer_ctx_block = f"\n{initial_pending_fixer_context}\n" if initial_pending_fixer_context else ""
@@ -1296,10 +2476,39 @@ def run_spec(
             _print_verdict(round_num, max_rounds, verdict)
 
             if verdict["approved"]:
-                ledger.finish("approved", flush=False)
+                ledger.finish("approved", flush=not dry_run)
                 if not dry_run:
-                    ledger.cleanup(resumed_ledger)
-                    _log("Done.")
+                    effective_direct_digest, retain_for_unwritable, unrecordable, _ = (
+                        ledger.mark_resumed_approved(
+                            target_completion,
+                            expected_run_id=resumed_ledger_run_id,
+                            expected_digest=active_direct_digest,
+                            expected_lineage_digest=resumed_ledger_lineage_digest,
+                            verified_ancestors=active_ancestors,
+                            verified_ancestor_nodes=verified_ancestor_nodes,
+                        )
+                    )
+                    expected_identities: dict[Path, tuple[str | None, str | None]] = {
+                        ledger.path: (ledger.data["run_id"], ledger.last_digest)
+                    }
+                    cleanup_resumed = (
+                        resumed_ledger
+                        if (resumed_ledger is not None and effective_direct_digest is not None)
+                        else None
+                    )
+                    if cleanup_resumed is not None:
+                        expected_identities[cleanup_resumed] = (
+                            resumed_ledger_run_id,
+                            effective_direct_digest,
+                        )
+                    _finish_approved_run(
+                        ledger,
+                        resumed_ledger=cleanup_resumed,
+                        input_fn=input_fn,
+                        expected_identities=expected_identities,
+                        retain_for_unwritable=retain_for_unwritable,
+                        unrecordable_checkpoints=unrecordable,
+                    )
                 return 0
 
             if round_num == max_rounds:
@@ -1428,6 +2637,12 @@ def run_code(
     initial_decisions: list[str] | None = None,
     initial_has_private_replies: bool = False,
     resumed_ledger: Path | None = None,
+    completion_ledger: Path | None = None,
+    resumed_ledger_run_id: str | None = None,
+    resumed_ledger_digest: str | None = None,
+    resumed_ledger_lineage_digest: str | None = None,
+    verified_ancestors: tuple[tuple[Path, str | None, str, str], ...] = (),
+    verified_ancestor_nodes: tuple[tuple[str | None, str], ...] = (),
 ) -> int:
     active_runner = runner or run_agent
     if not prompt and not spec_path:
@@ -1506,6 +2721,16 @@ def run_code(
         effective_initial_fixer_session if strict_initial_session else None
     )
 
+    code_chain_nodes: list[tuple[str | None, str]] = []
+    if completion_ledger is not None and resumed_ledger_lineage_digest is not None:
+        code_chain_nodes.append((resumed_ledger_run_id, resumed_ledger_lineage_digest))
+    for anc_rid, anc_ldig in verified_ancestor_nodes or tuple(
+        (rid, ldig) for _, rid, ldig, _ in verified_ancestors
+    ):
+        node = (anc_rid, anc_ldig)
+        if node not in code_chain_nodes:
+            code_chain_nodes.append(node)
+
     ledger = RunLedger(
         cwd,
         "code",
@@ -1538,8 +2763,25 @@ def run_code(
             "approved_decisions": list(user_decisions),
             "has_private_replies": initial_has_private_replies,
             "pending_fixer_context": initial_pending_fixer_context,
+            "resumed_from": (
+                {"run_id": resumed_ledger_run_id, "digest": resumed_ledger_lineage_digest}
+                if completion_ledger is not None and resumed_ledger_lineage_digest is not None
+                else None
+            ),
+            "resumed_chain": [
+                {"run_id": n_rid, "digest": n_dig} for n_rid, n_dig in code_chain_nodes
+            ],
         },
+        parent_lineage=(
+            (resumed_ledger_run_id, resumed_ledger_lineage_digest)
+            if completion_ledger is not None and resumed_ledger_lineage_digest is not None
+            else None
+        ),
     )
+
+    active_direct_digest = resumed_ledger_digest
+    active_ancestors: list[tuple[Path, str | None, str, str]] = list(verified_ancestors)
+    target_completion = completion_ledger if completion_ledger is not None else resumed_ledger
 
     current_step = "fix-resume" if initial_pending_fixer_turn is not None else ("review-1" if skip_author else "author")
     current_agent: AgentChoice | None = (
@@ -1552,6 +2794,13 @@ def run_code(
     # Refresh project context on the first review of any resumed run reusing a reviewer session.
     reviewer_needs_project_context = bool(reviewer_session)
     try:
+        if not dry_run and target_completion is not None:
+            active_direct_digest, active_ancestors = ledger.record_resumed_by(
+                target_completion,
+                expected_run_id=resumed_ledger_run_id,
+                expected_digest=active_direct_digest,
+                verified_ancestors=active_ancestors,
+            )
         if skip_author:
             if initial_pending_fixer_turn is not None:
                 _log(f"[fixer:{fixer.label()}] Resuming pending code fixes")
@@ -1746,10 +2995,39 @@ def run_code(
             _print_verdict(round_num, max_rounds, verdict)
 
             if verdict["approved"]:
-                ledger.finish("approved", flush=False)
+                ledger.finish("approved", flush=not dry_run)
                 if not dry_run:
-                    ledger.cleanup(resumed_ledger)
-                    _log("Done.")
+                    effective_direct_digest, retain_for_unwritable, unrecordable, _ = (
+                        ledger.mark_resumed_approved(
+                            target_completion,
+                            expected_run_id=resumed_ledger_run_id,
+                            expected_digest=active_direct_digest,
+                            expected_lineage_digest=resumed_ledger_lineage_digest,
+                            verified_ancestors=active_ancestors,
+                            verified_ancestor_nodes=verified_ancestor_nodes,
+                        )
+                    )
+                    expected_identities: dict[Path, tuple[str | None, str | None]] = {
+                        ledger.path: (ledger.data["run_id"], ledger.last_digest)
+                    }
+                    cleanup_resumed = (
+                        resumed_ledger
+                        if (resumed_ledger is not None and effective_direct_digest is not None)
+                        else None
+                    )
+                    if cleanup_resumed is not None:
+                        expected_identities[cleanup_resumed] = (
+                            resumed_ledger_run_id,
+                            effective_direct_digest,
+                        )
+                    _finish_approved_run(
+                        ledger,
+                        resumed_ledger=cleanup_resumed,
+                        input_fn=input_fn,
+                        expected_identities=expected_identities,
+                        retain_for_unwritable=retain_for_unwritable,
+                        unrecordable_checkpoints=unrecordable,
+                    )
                 return 0
 
             if round_num == max_rounds:
@@ -1962,11 +3240,16 @@ def run_resume(
     if not resolved_ledger.is_file():
         raise FileNotFoundError(f"Ledger file not found: {resolved_ledger}")
     try:
-        data = json.loads(resolved_ledger.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        raw_ledger_bytes = resolved_ledger.read_bytes()
+        data = json.loads(raw_ledger_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Invalid ledger JSON in {resolved_ledger}: {exc}") from exc
+    ledger_digest = hashlib.sha256(raw_ledger_bytes).hexdigest()
     if not isinstance(data, dict) or not isinstance(data.get("meta"), dict):
         raise ValueError(f"Malformed ledger structure in {resolved_ledger}")
+
+    if data.get("status") == "approved":
+        raise ValueError(f"Run ledger is already approved and cannot be resumed: {resolved_ledger}")
 
     task = data.get("task")
     if task not in ("spec", "code"):
@@ -2119,15 +3402,56 @@ def run_resume(
     approved_decisions = [str(d) for d in raw_decisions if isinstance(d, str) and d.strip()] if isinstance(raw_decisions, list) else []
 
     runs_dir_resolved = (cwd / ".orchestrator" / "runs").resolve()
+    is_local_checkpoint = (
+        resolved_ledger.parent == runs_dir_resolved
+        and resolved_ledger.suffix == ".json"
+    )
+    completion_ledger = resolved_ledger if is_local_checkpoint else None
     resumed_ledger = (
         resolved_ledger
-        if (
-            not ledger_path.expanduser().is_symlink()
-            and resolved_ledger.parent == runs_dir_resolved
-            and resolved_ledger.suffix == ".json"
-        )
+        if (is_local_checkpoint and not ledger_path.expanduser().is_symlink())
         else None
     )
+    raw_run_id = data.get("run_id")
+    current_run_id = raw_run_id if isinstance(raw_run_id, str) and raw_run_id.strip() else None
+    ledger_lineage_digest = _checkpoint_lineage_digest(data)
+    raw_resumed_by = data.get("resumed_by")
+    current_resumed_by = (
+        [str(x) for x in raw_resumed_by if isinstance(x, str) and x.strip()]
+        if isinstance(raw_resumed_by, list)
+        else []
+    )
+    if completion_ledger is not None:
+        try:
+            lineage_store = _load_lineage_store(runs_dir_resolved, strict=True)
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"Cannot verify completion status because lineage store "
+                f"{runs_dir_resolved / LINEAGE_STORE_NAME} could not be read: {exc}"
+            ) from exc
+        completed_by = _find_approved_descendant(
+            runs_dir_resolved,
+            completion_ledger,
+            current_run_id,
+            ledger_lineage_digest,
+            resumed_by=current_resumed_by,
+            task=task,
+            meta=meta,
+            lineage_store=lineage_store,
+        )
+        if completed_by:
+            raise ValueError(
+                f"Run ledger was already completed by approved run {completed_by} and cannot be resumed: "
+                f"{resolved_ledger}"
+            )
+        raw_ancestors, raw_ancestor_nodes = _resolve_verified_ancestors(
+            runs_dir_resolved, completion_ledger, data, lineage_store=lineage_store
+        )
+        verified_ancestors = tuple(raw_ancestors)
+        verified_ancestor_nodes = tuple(raw_ancestor_nodes)
+    else:
+        verified_ancestors = ()
+        verified_ancestor_nodes = ()
 
     project_file = Path(meta["project_file"]) if meta.get("project_file") else None
     project_text = meta.get("project_text")
@@ -2183,6 +3507,12 @@ def run_resume(
             initial_decisions=approved_decisions,
             initial_has_private_replies=has_private_replies,
             resumed_ledger=resumed_ledger,
+            completion_ledger=completion_ledger,
+            resumed_ledger_run_id=current_run_id,
+            resumed_ledger_digest=ledger_digest,
+            resumed_ledger_lineage_digest=ledger_lineage_digest,
+            verified_ancestors=verified_ancestors,
+            verified_ancestor_nodes=verified_ancestor_nodes,
         )
 
     raw_baselines = meta.get("repo_baselines")
@@ -2223,6 +3553,12 @@ def run_resume(
         initial_decisions=approved_decisions,
         initial_has_private_replies=has_private_replies,
         resumed_ledger=resumed_ledger,
+        completion_ledger=completion_ledger,
+        resumed_ledger_run_id=current_run_id,
+        resumed_ledger_digest=ledger_digest,
+        resumed_ledger_lineage_digest=ledger_lineage_digest,
+        verified_ancestors=verified_ancestors,
+        verified_ancestor_nodes=verified_ancestor_nodes,
     )
 
 

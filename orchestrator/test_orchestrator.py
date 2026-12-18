@@ -398,6 +398,12 @@ class AdapterTests(unittest.TestCase):
 
 
 class OrchestratorLoopTests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        isatty_patcher = mock.patch.object(sys.stdin, "isatty", return_value=False)
+        isatty_patcher.start()
+        self.addCleanup(isatty_patcher.stop)
+
     def test_spec_loop_resumes_same_fixer_and_approves_round_2(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)
@@ -463,8 +469,12 @@ class OrchestratorLoopTests(unittest.TestCase):
             self.assertEqual(calls[2]["resume_id"], "s-auth")
             self.assertEqual(calls[3]["resume_id"], "s-rev")
 
-            self.assertFalse((cwd / ".orchestrator" / "runs").exists())
-            self.assertFalse((cwd / ".orchestrator").exists())
+            # Non-interactive approved run keeps its ledger with status='approved' until deleted
+            ledgers = list((cwd / ".orchestrator" / "runs").glob("*.json"))
+            self.assertEqual(len(ledgers), 1)
+            saved = json.loads(ledgers[0].read_text(encoding="utf-8"))
+            self.assertEqual(saved["status"], "approved")
+            self.assertIn("finished_at", saved)
 
     def test_cross_agent_fixer_does_not_reuse_author_session_and_respects_max_rounds(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1174,7 +1184,11 @@ class OrchestratorLoopTests(unittest.TestCase):
             self.assertEqual(len(human_steps), 1)
             self.assertTrue(human_steps[0]["reply_received"])
             self.assertNotIn("reply", human_steps[0])
-            self.assertFalse((cwd / ".orchestrator" / "runs").exists())
+            final_ledgers = list((cwd / ".orchestrator" / "runs").glob("*.json"))
+            self.assertEqual(len(final_ledgers), 1)
+            final_saved = json.loads(final_ledgers[0].read_text(encoding="utf-8"))
+            self.assertEqual(final_saved["status"], "approved")
+            self.assertNotIn("Use JWT with 15m TTL", final_ledgers[0].read_text(encoding="utf-8"))
 
     def test_human_qa_stateless_fallback_and_abort_marks_needs_human(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1377,7 +1391,9 @@ class OrchestratorLoopTests(unittest.TestCase):
             agy_steps = [s for s in saved["steps"] if s.get("agent") == "agy"]
             for step in agy_steps:
                 self.assertEqual(step["cmd"][:3], ["agy", "-p", "<prompt>"])
-            self.assertFalse((repo / ".orchestrator" / "runs").exists())
+            final_ledgers = list((repo / ".orchestrator" / "runs").glob("*.json"))
+            self.assertEqual(len(final_ledgers), 1)
+            self.assertNotIn(unmarked_secret, final_ledgers[0].read_text(encoding="utf-8"))
 
             review_prompt = seen_prompts[2][1]
             self.assertNotIn(".orchestrator/runs", review_prompt)
@@ -1897,7 +1913,10 @@ class OrchestratorLoopTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertNotIn(prior_secret, stderr_buf.getvalue())
             self.assertNotIn(prior_secret, mid_run_ledger_2[0])
-            self.assertFalse((cwd / ".orchestrator" / "runs").exists())
+            remaining_ledgers = sorted((cwd / ".orchestrator" / "runs").glob("*.json"))
+            self.assertEqual(len(remaining_ledgers), 2)
+            for p in remaining_ledgers:
+                self.assertNotIn(prior_secret, p.read_text(encoding="utf-8"))
 
     def test_replacement_fixer_receives_saved_review_findings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3092,6 +3111,7 @@ class OrchestratorLoopTests(unittest.TestCase):
                 author_override="codex",
                 fixer_override="codex",
                 runner=swapped_runner,
+                input_fn=lambda _: "y",
             )
             self.assertEqual(rc_swap, 0)
             self.assertEqual(swapped_calls, [("spec", "codex", None), ("review", "codex", "high")])
@@ -3221,8 +3241,8 @@ class OrchestratorLoopTests(unittest.TestCase):
             self.assertEqual(rc_dry, 0)
             self.assertTrue(task_a_ledger.exists())
 
-            # Task B finishes and is approved in the same repo -> removes only Task B's ledger;
-            # Task A's recovery ledger and .orchestrator/project.md must stay intact.
+            # Task B finishes and is approved in non-interactive mode -> keeps its approved ledger
+            # and suggests deletion instead of auto-deleting.
             def ok_runner(agent, role, prompt, run_cwd, **kw):
                 if role == "code":
                     (repo / "a.py").write_text("2\n", encoding="utf-8")
@@ -3236,22 +3256,82 @@ class OrchestratorLoopTests(unittest.TestCase):
                     structured={"approved": True, "summary": "ok", "blocking": [], "non_blocking": []},
                 )
 
-            rc_b = orchestrator.run_code(
-                prompt="Task B",
-                spec_path=None,
-                verify_cmd=None,
-                author=adapters.AgentChoice("claude"),
-                reviewer=adapters.AgentChoice("codex"),
-                fixer=adapters.AgentChoice("claude"),
-                cwd=repo,
-                runner=ok_runner,
-            )
+            non_tty_stderr = io.StringIO()
+            with contextlib.redirect_stderr(non_tty_stderr):
+                rc_b = orchestrator.run_code(
+                    prompt="Task B",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    runner=ok_runner,
+                )
             self.assertEqual(rc_b, 0)
-            self.assertEqual(list((repo / ".orchestrator" / "runs").glob("*.json")), [task_a_ledger])
+            ledgers_after_b = sorted((repo / ".orchestrator" / "runs").glob("*.json"))
+            self.assertEqual(len(ledgers_after_b), 2)
+            task_b_ledger = next(p for p in ledgers_after_b if p != task_a_ledger)
+            self.assertEqual(json.loads(task_b_ledger.read_text(encoding="utf-8"))["status"], "approved")
+            self.assertIn("Saved run file(s):", non_tty_stderr.getvalue())
+            self.assertIn(str(task_b_ledger), non_tty_stderr.getvalue())
+            self.assertIn("Suggested cleanup", non_tty_stderr.getvalue())
             self.assertTrue(project_md.exists())
 
-            # Now resume Task A to approval -> removes both Task A's resumed ledger and original
-            # recovery ledger, then removes the now-empty .orchestrator/runs while keeping project.md.
+            # Interactive decline ('n') keeps the newly approved ledger and does not touch Task A
+            decline_stderr = io.StringIO()
+            decline_prompts: list[str] = []
+            with contextlib.redirect_stderr(decline_stderr):
+                rc_b_decline = orchestrator.run_code(
+                    prompt="Task B decline",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    runner=ok_runner,
+                    input_fn=lambda p: (decline_prompts.append(p), "n")[1],
+                )
+            self.assertEqual(rc_b_decline, 0)
+            self.assertEqual(decline_prompts, ["Delete finished run file(s)? [y/N]: "])
+            self.assertIn("Kept run file(s).", decline_stderr.getvalue())
+            ledgers_after_decline = sorted((repo / ".orchestrator" / "runs").glob("*.json"))
+            self.assertEqual(len(ledgers_after_decline), 3)
+            task_b_decline_ledger = next(
+                p for p in ledgers_after_decline if p not in (task_a_ledger, task_b_ledger)
+            )
+            self.assertEqual(
+                json.loads(task_b_decline_ledger.read_text(encoding="utf-8"))["status"], "approved"
+            )
+
+            # Interactive agreement ('y') removes ONLY this run's ledger; Task A and earlier ledgers stay intact.
+            agree_stderr = io.StringIO()
+            with contextlib.redirect_stderr(agree_stderr):
+                rc_b_agree = orchestrator.run_code(
+                    prompt="Task B agree",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    runner=ok_runner,
+                    input_fn=lambda _: "y",
+                )
+            self.assertEqual(rc_b_agree, 0)
+            self.assertIn("Deleted run file(s).", agree_stderr.getvalue())
+            self.assertEqual(
+                sorted((repo / ".orchestrator" / "runs").glob("*.json")),
+                sorted([task_a_ledger, task_b_ledger, task_b_decline_ledger]),
+            )
+
+            # Remove the kept Task B ledgers before checking directory cleanup when Task A finishes.
+            task_b_ledger.unlink()
+            task_b_decline_ledger.unlink()
+
+            # Now resume Task A to approval with user agreeing ('yes') -> removes both Task A's resumed
+            # ledger and original recovery ledger, then removes now-empty .orchestrator/runs while keeping project.md.
             rc_a = orchestrator.run_resume(
                 ledger_path=task_a_ledger,
                 runner=ok_runner,
@@ -3262,9 +3342,125 @@ class OrchestratorLoopTests(unittest.TestCase):
             self.assertTrue(project_md.exists())
             self.assertEqual(project_md.read_text(encoding="utf-8"), "Keep this project context.\n")
 
-            # Untrusted resumed_ledgers entries inside a checkpoint JSON must never be deleted
+            # Real foreground TTY path (stderr TTY, stdout redirected) writes prompt to stderr, not stdout.
+            class _TtyStringIO(io.StringIO):
+                def isatty(self) -> bool:
+                    return True
+
+            tty_lines = iter(["\n", "y\n"])
+            tty_stdout = io.StringIO()
+            tty_stderr = _TtyStringIO()
+            with (
+                mock.patch.object(sys.stdin, "isatty", return_value=True),
+                mock.patch.object(sys.stdin, "fileno", return_value=0),
+                mock.patch("orchestrator.os.tcgetpgrp", return_value=4242),
+                mock.patch("orchestrator.os.getpgrp", return_value=4242),
+                mock.patch.object(sys.stdin, "readline", side_effect=lambda: next(tty_lines)),
+                contextlib.redirect_stdout(tty_stdout),
+                contextlib.redirect_stderr(tty_stderr),
+            ):
+                rc_tty_keep = orchestrator.run_code(
+                    prompt="Task TTY keep",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    runner=ok_runner,
+                )
+                self.assertEqual(rc_tty_keep, 0)
+                tty_kept = list((repo / ".orchestrator" / "runs").glob("*.json"))
+                self.assertEqual(len(tty_kept), 1)
+                self.assertEqual(json.loads(tty_kept[0].read_text(encoding="utf-8"))["status"], "approved")
+
+                rc_tty_del = orchestrator.run_code(
+                    prompt="Task TTY delete",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    runner=ok_runner,
+                )
+                self.assertEqual(rc_tty_del, 0)
+                # Only the 'y' run's ledger was deleted; the previously kept ledger stays intact.
+                self.assertEqual(list((repo / ".orchestrator" / "runs").glob("*.json")), tty_kept)
+                tty_kept[0].unlink()
+            self.assertEqual(tty_stdout.getvalue(), "")
+            self.assertIn("Delete finished run file(s)? [y/N]: ", tty_stderr.getvalue())
+
+            # Spec mode also suggests deletion and deletes only when the user agrees
+            def spec_ok_runner(agent, role, prompt, run_cwd, **kw):
+                if role == "spec":
+                    (repo / "spec.md").write_text("# Spec\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="s-sp")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured={"approved": True, "summary": "ok", "blocking": [], "non_blocking": []},
+                )
+
+            rc_spec_keep = orchestrator.run_spec(
+                prompt="Write spec keep",
+                out_path=Path("spec.md"),
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=repo,
+                runner=spec_ok_runner,
+                input_fn=lambda _: "n",
+            )
+            self.assertEqual(rc_spec_keep, 0)
+            spec_kept = list((repo / ".orchestrator" / "runs").glob("*.json"))
+            self.assertEqual(len(spec_kept), 1)
+            self.assertEqual(json.loads(spec_kept[0].read_text(encoding="utf-8"))["status"], "approved")
+            spec_kept[0].unlink()
+
+            rc_spec_del = orchestrator.run_spec(
+                prompt="Write spec del",
+                out_path=Path("spec.md"),
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=repo,
+                runner=spec_ok_runner,
+                input_fn=lambda _: "y",
+            )
+            self.assertEqual(rc_spec_del, 0)
+            self.assertFalse((repo / ".orchestrator" / "runs").exists())
+
+            # Cleanup OSError after approval logs a warning and still returns 0 without marking failed
+            warn_stderr = io.StringIO()
+            with (
+                mock.patch.object(orchestrator.RunLedger, "cleanup", side_effect=PermissionError("denied")),
+                contextlib.redirect_stderr(warn_stderr),
+            ):
+                rc_warn = orchestrator.run_code(
+                    prompt="Task perm warn",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    runner=ok_runner,
+                    input_fn=lambda _: "y",
+                )
+            self.assertEqual(rc_warn, 0)
+            self.assertIn("Warning: failed to delete run file(s)", warn_stderr.getvalue())
+            warn_ledgers = list((repo / ".orchestrator" / "runs").glob("*.json"))
+            self.assertEqual(len(warn_ledgers), 1)
+            self.assertEqual(json.loads(warn_ledgers[0].read_text(encoding="utf-8"))["status"], "approved")
+            warn_ledgers[0].unlink()
+
+            # Untrusted resumed_ledgers entries inside a checkpoint JSON must never be deleted even when user agrees
             runs_dir = repo / ".orchestrator" / "runs"
-            runs_dir.mkdir(parents=True)
+            runs_dir.mkdir(parents=True, exist_ok=True)
             unrelated_ledger = runs_dir / "unrelated-task.json"
             unrelated_ledger.write_text('{"status": "needs_human"}\n', encoding="utf-8")
             crafted_ledger = runs_dir / "crafted.json"
@@ -3288,10 +3484,1388 @@ class OrchestratorLoopTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            rc_crafted = orchestrator.run_resume(ledger_path=crafted_ledger, runner=ok_runner)
+            rc_crafted = orchestrator.run_resume(
+                ledger_path=crafted_ledger, runner=ok_runner, input_fn=lambda _: "y"
+            )
             self.assertEqual(rc_crafted, 0)
             self.assertFalse(crafted_ledger.exists())
             self.assertTrue(unrelated_ledger.exists())
+
+    def test_cleanup_prompt_fg_bg_stderr_resume_guard_and_exact_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "1\n"})
+
+            def ok_runner(agent, role, prompt, run_cwd, **kw):
+                if role == "code":
+                    (repo / "a.py").write_text("2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="s-ok")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured={"approved": True, "summary": "ok", "blocking": [], "non_blocking": []},
+                )
+
+            # 1. Background job with TTY stdin (tcgetpgrp != getpgrp) must NOT prompt/read stdin
+            bg_stderr = io.StringIO()
+            bg_stdout = io.StringIO()
+            with (
+                mock.patch.object(sys.stdin, "isatty", return_value=True),
+                mock.patch.object(sys.stdin, "fileno", return_value=0),
+                mock.patch("orchestrator.os.tcgetpgrp", return_value=9999),
+                mock.patch("orchestrator.os.getpgrp", return_value=4242),
+                mock.patch.object(
+                    sys.stdin, "readline", side_effect=AssertionError("background job must not read stdin")
+                ),
+                contextlib.redirect_stdout(bg_stdout),
+                contextlib.redirect_stderr(bg_stderr),
+            ):
+                self.assertFalse(orchestrator._is_interactive_stdin())
+                rc_bg = orchestrator.run_code(
+                    prompt="Background approved run",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    runner=ok_runner,
+                )
+            self.assertEqual(rc_bg, 0)
+            self.assertEqual(bg_stdout.getvalue(), "")
+            self.assertIn("Suggested cleanup", bg_stderr.getvalue())
+            self.assertNotIn("Delete finished run file(s)?", bg_stderr.getvalue())
+            approved_ledger = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            self.assertEqual(json.loads(approved_ledger.read_text(encoding="utf-8"))["status"], "approved")
+
+            # tcgetpgrp OSError (e.g. ENOTTY / detached terminal) also returns False
+            with (
+                mock.patch.object(sys.stdin, "isatty", return_value=True),
+                mock.patch.object(sys.stdin, "fileno", return_value=0),
+                mock.patch("orchestrator.os.tcgetpgrp", side_effect=OSError("ENOTTY")),
+            ):
+                self.assertFalse(orchestrator._is_interactive_stdin())
+
+            # 2. Resuming an already-approved ledger is rejected before invoking any agent or verify step
+            resume_called = False
+
+            def should_not_run(*args, **kwargs):
+                nonlocal resume_called
+                resume_called = True
+                raise AssertionError("agent must not be invoked for approved ledger")
+
+            with self.assertRaisesRegex(ValueError, "already approved"):
+                orchestrator.run_resume(ledger_path=approved_ledger, runner=should_not_run)
+            self.assertFalse(resume_called)
+            # CLI main() reports error and exits 2 (including --dry-run) without creating new ledgers
+            ledgers_before = set((repo / ".orchestrator" / "runs").glob("*.json"))
+            err_buf = io.StringIO()
+            with (
+                mock.patch("orchestrator.run_agent", side_effect=should_not_run),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                self.assertEqual(orchestrator.main(["resume", str(approved_ledger)]), 2)
+                self.assertEqual(orchestrator.main(["resume", str(approved_ledger), "--dry-run"]), 2)
+            self.assertIn("already approved", err_buf.getvalue())
+            self.assertFalse(resume_called)
+            self.assertEqual(set((repo / ".orchestrator" / "runs").glob("*.json")), ledgers_before)
+            approved_ledger.unlink()
+
+            # 3. Deleting on user confirmation removes ONLY the exact files displayed to the user:
+            #    if a resumed checkpoint was missing when listed and reappears during the prompt, keep it.
+            ledger = orchestrator.RunLedger(repo, "code", "exact-targets", {"cwd": str(repo)})
+            ledger.finish("approved", flush=True)
+            reappearing = repo / ".orchestrator" / "runs" / "reappearing-checkpoint.json"
+            self.assertFalse(reappearing.exists())
+
+            confirm_stderr = io.StringIO()
+
+            def recreate_during_prompt(prompt: str) -> str:
+                self.assertEqual(prompt, "Delete finished run file(s)? [y/N]: ")
+                reappearing.write_text('{"status": "needs_human"}\n', encoding="utf-8")
+                return "y"
+
+            with contextlib.redirect_stderr(confirm_stderr):
+                orchestrator._finish_approved_run(
+                    ledger, resumed_ledger=reappearing, input_fn=recreate_during_prompt
+                )
+            self.assertNotIn(str(reappearing), confirm_stderr.getvalue())
+            self.assertFalse(ledger.path.exists())
+            self.assertTrue(reappearing.exists(), "unlisted file reappearing during prompt must not be deleted")
+            reappearing.unlink()
+
+            # 4. Foreground TTY stdin with stderr redirected (2>run.log):
+            #    a) stdout is still a TTY -> file list and question appear on stdout and accept input.
+            class _TtyStringIO(io.StringIO):
+                def isatty(self) -> bool:
+                    return True
+
+            out_tty = _TtyStringIO()
+            err_log = io.StringIO()
+            with (
+                mock.patch.object(sys.stdin, "isatty", return_value=True),
+                mock.patch.object(sys.stdin, "fileno", return_value=0),
+                mock.patch("orchestrator.os.tcgetpgrp", return_value=4242),
+                mock.patch("orchestrator.os.getpgrp", return_value=4242),
+                mock.patch.object(sys.stdin, "readline", return_value="y\n"),
+                contextlib.redirect_stdout(out_tty),
+                contextlib.redirect_stderr(err_log),
+            ):
+                rc_err_redir = orchestrator.run_code(
+                    prompt="Stderr redirected stdout tty",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    runner=ok_runner,
+                )
+            self.assertEqual(rc_err_redir, 0)
+            self.assertIn("Saved run file(s):", out_tty.getvalue())
+            self.assertIn("Delete finished run file(s)? [y/N]: ", out_tty.getvalue())
+            self.assertIn("Deleted run file(s).", out_tty.getvalue())
+            self.assertFalse((repo / ".orchestrator" / "runs").exists())
+
+            #    b) BOTH stdout and stderr redirected -> neither output stream is a TTY, so do NOT wait for stdin.
+            out_redir = io.StringIO()
+            err_redir = io.StringIO()
+            with (
+                mock.patch.object(sys.stdin, "isatty", return_value=True),
+                mock.patch.object(sys.stdin, "fileno", return_value=0),
+                mock.patch("orchestrator.os.tcgetpgrp", return_value=4242),
+                mock.patch("orchestrator.os.getpgrp", return_value=4242),
+                mock.patch.object(
+                    sys.stdin, "readline", side_effect=AssertionError("must not wait when prompt is invisible")
+                ),
+                contextlib.redirect_stdout(out_redir),
+                contextlib.redirect_stderr(err_redir),
+            ):
+                rc_both_redir = orchestrator.run_code(
+                    prompt="Both redirected",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    runner=ok_runner,
+                )
+            self.assertEqual(rc_both_redir, 0)
+            self.assertEqual(out_redir.getvalue(), "")
+            self.assertIn("Suggested cleanup", err_redir.getvalue())
+            self.assertNotIn("Delete finished run file(s)?", err_redir.getvalue())
+            for p in (repo / ".orchestrator" / "runs").glob("*.json"):
+                p.unlink()
+
+            # 5. Resuming a stopped local checkpoint to approval (declining cleanup) prevents resuming
+            #    both the original checkpoint AND earlier ancestor checkpoints in a multi-hop chain.
+            def stop_on_review(agent, role, prompt, run_cwd, **kw):
+                if role == "code":
+                    (repo / "a.py").write_text("3\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="s-hop")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured={
+                        "approved": False,
+                        "summary": "Needs work",
+                        "blocking": [{"location": "a.py:1", "issue": "bad", "suggested_fix": "fix"}],
+                        "non_blocking": [],
+                    },
+                    session_id="r-hop",
+                )
+
+            rc_stop1 = orchestrator.run_code(
+                prompt="Chain task",
+                spec_path=None,
+                verify_cmd=None,
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=repo,
+                max_rounds=1,
+                runner=stop_on_review,
+            )
+            self.assertEqual(rc_stop1, 1)
+            cp1 = next((repo / ".orchestrator" / "runs").glob("*.json"))
+
+            # Hop 2 also stops at max_rounds=1
+            before_hop2 = {cp1}
+            rc_stop2 = orchestrator.run_resume(ledger_path=cp1, max_rounds=1, runner=stop_on_review)
+            self.assertEqual(rc_stop2, 1)
+            cp2 = next(iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - before_hop2))
+
+            # Hop 3 approves and user declines deletion -> cp2 is marked approved, cp3 links cp1+cp2
+            before_hop3 = {cp1, cp2}
+            rc_approve3 = orchestrator.run_resume(
+                ledger_path=cp2, max_rounds=2, runner=ok_runner, input_fn=lambda _: "n"
+            )
+            self.assertEqual(rc_approve3, 0)
+            cp3 = next(iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - before_hop3))
+            self.assertEqual(json.loads(cp2.read_text(encoding="utf-8"))["status"], "approved")
+            self.assertEqual(json.loads(cp3.read_text(encoding="utf-8"))["status"], "approved")
+
+            # Attempting to resume cp3, cp2, or ancestor cp1 must be rejected without invoking runner
+            for finished_cp in (cp3, cp2, cp1):
+                with self.assertRaisesRegex(ValueError, "already (approved|completed)"):
+                    orchestrator.run_resume(ledger_path=finished_cp, runner=should_not_run)
+            self.assertFalse(resume_called)
+
+            # Even if cp3 is manually deleted later, cp2 and ancestor cp1 still record status='approved'
+            cp3.unlink()
+            for finished_cp in (cp2, cp1):
+                with self.assertRaisesRegex(ValueError, "already approved"):
+                    orchestrator.run_resume(ledger_path=finished_cp, runner=should_not_run)
+            self.assertFalse(resume_called)
+            cp2.unlink()
+            cp1.unlink()
+
+            # 5b. Multi-hop chain A -> B -> C approved WITH user accepting cleanup ('y'):
+            #     C and B are deleted, while surviving ancestor A is marked approved before cleanup.
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Chain cleanup task",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            chain_a = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            self.assertEqual(orchestrator.run_resume(ledger_path=chain_a, max_rounds=1, runner=stop_on_review), 1)
+            chain_b = next(iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - {chain_a}))
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=chain_b, max_rounds=2, runner=ok_runner, input_fn=lambda _: "y"
+                ),
+                0,
+            )
+            self.assertFalse(chain_b.exists())
+            self.assertEqual(list((repo / ".orchestrator" / "runs").glob("*.json")), [chain_a])
+            self.assertEqual(json.loads(chain_a.read_text(encoding="utf-8"))["status"], "approved")
+            with self.assertRaisesRegex(ValueError, "already approved"):
+                orchestrator.run_resume(ledger_path=chain_a, runner=should_not_run)
+            self.assertFalse(resume_called)
+            chain_a.unlink()
+
+            # 6. Replacing a checkpoint pathname with an unrelated stopped checkpoint during review
+            #    must NOT mark the unrelated checkpoint as approved when cleanup is declined.
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Original task",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            orig_cp = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            unrelated_payload = json.loads(orig_cp.read_text(encoding="utf-8"))
+            unrelated_payload["run_id"] = "unrel999"
+            unrelated_payload["status"] = "max_rounds_exceeded"
+            unrelated_payload["meta"]["prompt"] = "Unrelated stopped task"
+
+            def swap_checkpoint_during_review(agent, role, prompt, run_cwd, **kw):
+                orig_cp.write_text(json.dumps(unrelated_payload, indent=2) + "\n", encoding="utf-8")
+                return ok_runner(agent, role, prompt, run_cwd, **kw)
+
+            # 6a. Replacing a checkpoint pathname with an unrelated stopped checkpoint during review
+            #     must NOT mark it approved AND must NOT list or delete it even when user confirms 'y'.
+            swap_stderr = io.StringIO()
+            with contextlib.redirect_stderr(swap_stderr):
+                self.assertEqual(
+                    orchestrator.run_resume(
+                        ledger_path=orig_cp,
+                        max_rounds=2,
+                        runner=swap_checkpoint_during_review,
+                        input_fn=lambda _: "y",
+                    ),
+                    0,
+                )
+            # Replaced checkpoint was excluded from cleanup targets and kept intact; only the new ledger was deleted.
+            self.assertNotIn(str(orig_cp), swap_stderr.getvalue())
+            self.assertEqual(list((repo / ".orchestrator" / "runs").glob("*.json")), [orig_cp])
+            self.assertEqual(json.loads(orig_cp.read_text(encoding="utf-8"))["run_id"], "unrel999")
+            self.assertEqual(json.loads(orig_cp.read_text(encoding="utf-8"))["status"], "max_rounds_exceeded")
+
+            # 6b. Replacing the checkpoint WHILE the cleanup prompt is open must skip deleting it on 'y'.
+            prompt_swap_payload = json.loads(orig_cp.read_text(encoding="utf-8"))
+            prompt_swap_payload["run_id"] = "unrel888"
+            prompt_swap_payload["status"] = "max_rounds_exceeded"
+            prompt_swap_payload["meta"]["prompt"] = "Swapped while prompt open"
+
+            def swap_during_prompt(_prompt: str) -> str:
+                orig_cp.write_text(json.dumps(prompt_swap_payload, indent=2) + "\n", encoding="utf-8")
+                return "y"
+
+            prompt_swap_stderr = io.StringIO()
+            with contextlib.redirect_stderr(prompt_swap_stderr):
+                self.assertEqual(
+                    orchestrator.run_resume(
+                        ledger_path=orig_cp,
+                        max_rounds=2,
+                        runner=ok_runner,
+                        input_fn=swap_during_prompt,
+                    ),
+                    0,
+                )
+            self.assertIn("because its contents changed", prompt_swap_stderr.getvalue())
+            self.assertEqual(list((repo / ".orchestrator" / "runs").glob("*.json")), [orig_cp])
+            self.assertEqual(json.loads(orig_cp.read_text(encoding="utf-8"))["run_id"], "unrel888")
+            self.assertEqual(json.loads(orig_cp.read_text(encoding="utf-8"))["status"], "max_rounds_exceeded")
+            # Unrelated checkpoint can still be resumed cleanly
+            self.assertEqual(
+                orchestrator.run_resume(ledger_path=orig_cp, max_rounds=2, runner=ok_runner, input_fn=lambda _: "y"),
+                0,
+            )
+            self.assertFalse((repo / ".orchestrator" / "runs").exists())
+
+            # 7. Invalid UTF-8 sibling .json in .orchestrator/runs/ must not break resume or approval scan
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="UTF-8 resilience task",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            valid_cp = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            bad_utf8 = repo / ".orchestrator" / "runs" / "corrupt-bytes.json"
+            bad_utf8.write_bytes(b"\xff\xfe\x00not-utf8")
+            self.assertEqual(
+                orchestrator.run_resume(ledger_path=valid_cp, max_rounds=2, runner=ok_runner, input_fn=lambda _: "y"),
+                0,
+            )
+            self.assertFalse(valid_cp.exists())
+            self.assertTrue(bad_utf8.exists())
+            bad_utf8.unlink()
+
+            # 8. Resuming a local checkpoint through a symlink tracks completion on the resolved target
+            #    while preserving the symlink restriction against deleting it.
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Symlink resume task",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            target_cp = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            link_cp = repo / "latest-checkpoint.json"
+            link_cp.symlink_to(target_cp)
+            self.assertEqual(
+                orchestrator.run_resume(ledger_path=link_cp, max_rounds=2, runner=ok_runner, input_fn=lambda _: "y"),
+                0,
+            )
+            # Symlink restriction: neither symlink nor resolved checkpoint deleted; only the new ledger was deleted.
+            self.assertTrue(link_cp.is_symlink())
+            self.assertTrue(target_cp.exists())
+            self.assertEqual(list((repo / ".orchestrator" / "runs").glob("*.json")), [target_cp])
+            # Completion WAS recorded on the resolved local checkpoint, blocking further resumes via either path.
+            self.assertEqual(json.loads(target_cp.read_text(encoding="utf-8"))["status"], "approved")
+            for finished_path in (link_cp, target_cp):
+                with self.assertRaisesRegex(ValueError, "already approved"):
+                    orchestrator.run_resume(ledger_path=finished_path, runner=should_not_run)
+            self.assertFalse(resume_called)
+            link_cp.unlink()
+            target_cp.unlink()
+
+            # 9. Read-only ancestor checkpoint: completion evidence is persisted independently of
+            #    checkpoint permissions so confirmed cleanup ('y') can delete B and C while keeping
+            #    read-only A unresumable both while read-only AND after write permission is restored.
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Read-only ancestor task",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            ro_a = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            # Make A read-only BEFORE the very first resume and keep it read-only throughout!
+            ro_a.chmod(0o444)
+            try:
+                self.assertEqual(orchestrator.run_resume(ledger_path=ro_a, max_rounds=1, runner=stop_on_review), 1)
+                ro_b = next(iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - {ro_a}))
+                self.assertEqual(
+                    orchestrator.run_resume(
+                        ledger_path=ro_b, max_rounds=2, runner=ok_runner, input_fn=lambda _: "y"
+                    ),
+                    0,
+                )
+                # B and C were deleted on 'y'; only A remains among .json ledgers.
+                self.assertFalse(ro_b.exists())
+                self.assertEqual(list((repo / ".orchestrator" / "runs").glob("*.json")), [ro_a])
+                # Resuming read-only A is rejected even after confirmed cleanup.
+                with self.assertRaisesRegex(ValueError, "already completed"):
+                    orchestrator.run_resume(ledger_path=ro_a, runner=should_not_run)
+                self.assertFalse(resume_called)
+            finally:
+                ro_a.chmod(0o644)
+            # Restoring write permission on A must STILL keep A unresumable!
+            with self.assertRaisesRegex(ValueError, "already completed"):
+                orchestrator.run_resume(ledger_path=ro_a, runner=should_not_run)
+            self.assertFalse(resume_called)
+            for p in (repo / ".orchestrator" / "runs").glob("*.json"):
+                p.unlink()
+
+            # 9b. Single-hop read-only checkpoint: restoring write permission after approval
+            #     (even while the approval ledger remains or after deleting it) keeps it unresumable.
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Single-hop read-only task",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            ro_single = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            ro_single.chmod(0o444)
+            try:
+                self.assertEqual(
+                    orchestrator.run_resume(
+                        ledger_path=ro_single, max_rounds=2, runner=ok_runner, input_fn=lambda _: "n"
+                    ),
+                    0,
+                )
+                ro_single_approved = next(
+                    iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - {ro_single})
+                )
+            finally:
+                ro_single.chmod(0o644)
+            # Writable again while approval ledger remains -> still rejected
+            with self.assertRaisesRegex(ValueError, "already completed"):
+                orchestrator.run_resume(ledger_path=ro_single, runner=should_not_run)
+            self.assertFalse(resume_called)
+            # Even if the approval ledger is manually removed -> still rejected via lineage store
+            ro_single_approved.unlink()
+            with self.assertRaisesRegex(ValueError, "already completed"):
+                orchestrator.run_resume(ledger_path=ro_single, runner=should_not_run)
+            self.assertFalse(resume_called)
+            ro_single.unlink()
+
+            # 9c. Fallback when BOTH an ancestor checkpoint AND .lineage are unwritable:
+            #     the newly approved ledger itself is retained on 'y' as the completion record.
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Double read-only fallback task",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            ro2_a = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            self.assertEqual(orchestrator.run_resume(ledger_path=ro2_a, max_rounds=1, runner=stop_on_review), 1)
+            ro2_b = next(iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - {ro2_a}))
+            lineage_file = repo / ".orchestrator" / "runs" / orchestrator.LINEAGE_STORE_NAME
+            ro2_a.chmod(0o444)
+            lineage_file.chmod(0o444)
+            try:
+                ro2_stderr = io.StringIO()
+                with contextlib.redirect_stderr(ro2_stderr):
+                    self.assertEqual(
+                        orchestrator.run_resume(
+                            ledger_path=ro2_b, max_rounds=2, runner=ok_runner, input_fn=lambda _: "y"
+                        ),
+                        0,
+                    )
+                self.assertIn("Retaining ", ro2_stderr.getvalue())
+                surviving_ro2 = sorted((repo / ".orchestrator" / "runs").glob("*.json"))
+                self.assertEqual(len(surviving_ro2), 3)
+                with self.assertRaisesRegex(ValueError, "already completed"):
+                    orchestrator.run_resume(ledger_path=ro2_a, runner=should_not_run)
+                self.assertFalse(resume_called)
+            finally:
+                if lineage_file.exists():
+                    lineage_file.chmod(0o644)
+                ro2_a.chmod(0o644)
+            # Even after restoring write permission, retained ro2_b/ro2_c still block resuming ro2_a
+            with self.assertRaisesRegex(ValueError, "already completed"):
+                orchestrator.run_resume(ledger_path=ro2_a, runner=should_not_run)
+            self.assertFalse(resume_called)
+            for p in (repo / ".orchestrator" / "runs").glob("*.json"):
+                p.unlink()
+
+            # 10. Unverified ancestry in a checkpoint (incorrect ID in resumed_from_run_ids or forged
+            #     resumed_from pointing at an unrelated workflow) must NOT mark the unrelated workflow approved.
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Unrelated workflow U",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            unrelated_u = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            u_raw = unrelated_u.read_bytes()
+            u_data = json.loads(u_raw.decode("utf-8"))
+            u_rid = u_data["run_id"]
+            u_digest = orchestrator.hashlib.sha256(u_raw).hexdigest()
+
+            before_x = {unrelated_u}
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Separate workflow X",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            cp_x = next(iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - before_x))
+            # Inject bogus legacy resumed_from_run_ids AND a forged resumed_from pointing at unrelated U
+            x_data = json.loads(cp_x.read_text(encoding="utf-8"))
+            x_data["meta"]["resumed_from_run_ids"] = [u_rid]
+            x_data["meta"]["resumed_from"] = {"run_id": u_rid, "digest": u_digest}
+            cp_x.write_text(json.dumps(x_data, indent=2) + "\n", encoding="utf-8")
+
+            self.assertEqual(
+                orchestrator.run_resume(ledger_path=cp_x, max_rounds=2, runner=ok_runner, input_fn=lambda _: "n"),
+                0,
+            )
+            # Unrelated workflow U must remain untouched and still resumable!
+            self.assertEqual(json.loads(unrelated_u.read_text(encoding="utf-8"))["status"], "max_rounds_exceeded")
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=unrelated_u, max_rounds=2, runner=ok_runner, input_fn=lambda _: "y"
+                ),
+                0,
+            )
+            for p in (repo / ".orchestrator" / "runs").glob("*.json"):
+                p.unlink()
+
+            # 11. Four-run chain A -> B -> C -> D with intermediate B deleted before D runs,
+            #     then user accepts cleanup ('y') on D: A must still be marked approved and unresumable.
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Four-hop missing-middle task",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            hop_a = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            self.assertEqual(orchestrator.run_resume(ledger_path=hop_a, max_rounds=1, runner=stop_on_review), 1)
+            hop_b = next(iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - {hop_a}))
+            self.assertEqual(orchestrator.run_resume(ledger_path=hop_b, max_rounds=1, runner=stop_on_review), 1)
+            hop_c = next(iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - {hop_a, hop_b}))
+            # Delete intermediate B before resuming C into D
+            hop_b.unlink()
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=hop_c, max_rounds=2, runner=ok_runner, input_fn=lambda _: "y"
+                ),
+                0,
+            )
+            self.assertFalse(hop_c.exists())
+            self.assertEqual(list((repo / ".orchestrator" / "runs").glob("*.json")), [hop_a])
+            self.assertEqual(json.loads(hop_a.read_text(encoding="utf-8"))["status"], "approved")
+            with self.assertRaisesRegex(ValueError, "already approved"):
+                orchestrator.run_resume(ledger_path=hop_a, runner=should_not_run)
+            self.assertFalse(resume_called)
+            hop_a.unlink()
+
+            # 12. Two independent runs with IDENTICAL task, directory, prompt, and output:
+            #     even a forged parent link carrying the independent run's exact run_id and lineage hash
+            #     must NOT mark the independent run approved because it lacks an orchestrator forward link.
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Identical prompt task",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            indep_1 = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            indep_1_data = json.loads(indep_1.read_text(encoding="utf-8"))
+            indep_1_rid = indep_1_data["run_id"]
+            indep_1_ldig = orchestrator._checkpoint_lineage_digest(indep_1_data)
+
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Identical prompt task",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            indep_2 = next(iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - {indep_1}))
+            indep_2_data = json.loads(indep_2.read_text(encoding="utf-8"))
+            indep_2_data["meta"]["resumed_from"] = {"run_id": indep_1_rid, "digest": indep_1_ldig}
+            indep_2_data["meta"]["resumed_chain"] = [{"run_id": indep_1_rid, "digest": indep_1_ldig}]
+            indep_2.write_text(json.dumps(indep_2_data, indent=2) + "\n", encoding="utf-8")
+
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=indep_2, max_rounds=2, runner=ok_runner, input_fn=lambda _: "n"
+                ),
+                0,
+            )
+            # Independent run 1 must remain stopped and resumable!
+            self.assertEqual(json.loads(indep_1.read_text(encoding="utf-8"))["status"], "max_rounds_exceeded")
+            self.assertEqual(
+                orchestrator.run_resume(
+                    ledger_path=indep_1, max_rounds=2, runner=ok_runner, input_fn=lambda _: "y"
+                ),
+                0,
+            )
+            for p in (repo / ".orchestrator" / "runs").glob("*.json"):
+                p.unlink()
+
+            # 13. Atomic checkpoint update: a simulated partial write failure during approval update
+            #     must leave the original checkpoint intact as valid JSON with no leftover .tmp files,
+            #     and retain the newly approved ledger as the completion record.
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Atomic write test",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            atomic_cp = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            real_fdopen = orchestrator.os.fdopen
+            real_atomic = orchestrator._atomic_write_bytes
+
+            def fail_mid_write_on_atomic_cp(target: Path, data: bytes) -> None:
+                if target.resolve() == atomic_cp.resolve() and b'"status": "approved"' in data:
+                    class _PartialFailWriter:
+                        def __init__(self, f):
+                            self._f = f
+
+                        def write(self, b: bytes) -> int:
+                            self._f.write(b[:12])
+                            raise OSError("simulated disk full mid-write")
+
+                        def flush(self) -> None:
+                            self._f.flush()
+
+                        def fileno(self) -> int:
+                            return self._f.fileno()
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *args):
+                            self._f.close()
+
+                    with mock.patch("orchestrator.os.fdopen", side_effect=lambda fd, mode: _PartialFailWriter(real_fdopen(fd, mode))):
+                        return real_atomic(target, data)
+                return real_atomic(target, data)
+
+            atomic_stderr = io.StringIO()
+            with (
+                mock.patch("orchestrator._atomic_write_bytes", side_effect=fail_mid_write_on_atomic_cp),
+                contextlib.redirect_stderr(atomic_stderr),
+            ):
+                self.assertEqual(
+                    orchestrator.run_resume(
+                        ledger_path=atomic_cp, max_rounds=2, runner=ok_runner, input_fn=lambda _: "n"
+                    ),
+                    0,
+                )
+            # Original checkpoint must still be valid, un-truncated JSON with its stopped status
+            parsed_atomic = json.loads(atomic_cp.read_text(encoding="utf-8"))
+            self.assertEqual(parsed_atomic["status"], "max_rounds_exceeded")
+            # No leftover .tmp files in .orchestrator/runs/
+            self.assertEqual(list((repo / ".orchestrator" / "runs").glob("*.tmp")), [])
+            # Completion evidence was persisted and blocks resuming atomic_cp
+            self.assertIn("failed to update resumed checkpoint", atomic_stderr.getvalue())
+            with self.assertRaisesRegex(ValueError, "already completed"):
+                orchestrator.run_resume(ledger_path=atomic_cp, runner=should_not_run)
+            self.assertFalse(resume_called)
+            for p in (repo / ".orchestrator" / "runs").glob("*.json"):
+                p.unlink()
+
+            # 14. Full lineage verification before blocking resume: an unrelated approved ledger
+            #     borrowing the run_id of a real stopped child (with an invalid digest OR even with
+            #     the child's real digest, without a verified child -> approved link) must NOT block
+            #     resuming the valid parent checkpoint — both with and without .lineage present.
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Borrowed child link task",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            parent_a = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            self.assertEqual(orchestrator.run_resume(ledger_path=parent_a, max_rounds=1, runner=stop_on_review), 1)
+            child_b = next(iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - {parent_a}))
+            parent_a_data = json.loads(parent_a.read_text(encoding="utf-8"))
+            child_b_data = json.loads(child_b.read_text(encoding="utf-8"))
+            a_rid = parent_a_data["run_id"]
+            a_ldig = orchestrator._checkpoint_lineage_digest(parent_a_data)
+            b_rid = child_b_data["run_id"]
+            b_ldig = orchestrator._checkpoint_lineage_digest(child_b_data)
+            self.assertIn(b_rid, parent_a_data.get("resumed_by", []))
+
+            # Create an unrelated approved ledger for the exact same workflow/prompt
+            before_unrel = {parent_a, child_b}
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Borrowed child link task",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=ok_runner,
+                    input_fn=lambda _: "n",
+                ),
+                0,
+            )
+            unrel_approved = next(iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - before_unrel))
+            unrel_data = json.loads(unrel_approved.read_text(encoding="utf-8"))
+
+            # Case 14a: borrowed child_b run_id with an INVALID digest + valid parent_a link
+            unrel_data["meta"]["resumed_from"] = {"run_id": b_rid, "digest": "0" * 64}
+            unrel_data["meta"]["resumed_chain"] = [
+                {"run_id": b_rid, "digest": "0" * 64},
+                {"run_id": a_rid, "digest": a_ldig},
+            ]
+            unrel_approved.write_text(json.dumps(unrel_data, indent=2) + "\n", encoding="utf-8")
+            self.assertEqual(
+                orchestrator.run_resume(ledger_path=parent_a, max_rounds=1, dry_run=True, runner=ok_runner),
+                0,
+            )
+
+            # Case 14b: borrowed child_b run_id with child_b's REAL digest (still no link from B -> unrel)
+            unrel_data["meta"]["resumed_from"] = {"run_id": b_rid, "digest": b_ldig}
+            unrel_data["meta"]["resumed_chain"] = [
+                {"run_id": b_rid, "digest": b_ldig},
+                {"run_id": a_rid, "digest": a_ldig},
+            ]
+            unrel_approved.write_text(json.dumps(unrel_data, indent=2) + "\n", encoding="utf-8")
+            self.assertEqual(
+                orchestrator.run_resume(ledger_path=parent_a, max_rounds=1, dry_run=True, runner=ok_runner),
+                0,
+            )
+
+            # Case 14c: same check with .lineage removed (pure in-ledger verification)
+            lineage_store = repo / ".orchestrator" / "runs" / orchestrator.LINEAGE_STORE_NAME
+            if lineage_store.exists():
+                lineage_store.unlink()
+            self.assertEqual(
+                orchestrator.run_resume(ledger_path=parent_a, max_rounds=1, dry_run=True, runner=ok_runner),
+                0,
+            )
+            # And actual non-dry-run resume of parent_a succeeds cleanly!
+            self.assertEqual(
+                orchestrator.run_resume(ledger_path=parent_a, max_rounds=2, runner=ok_runner, input_fn=lambda _: "y"),
+                0,
+            )
+            for p in (repo / ".orchestrator" / "runs").glob("*.json"):
+                p.unlink()
+
+            # 15. Both checkpoint and .lineage read-only FROM THE START: neither can record the
+            #     resume link, so retaining the approved ledger cannot block resume. The CLI must
+            #     report that completion could not be recorded instead of claiming retention preserves it.
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Unrecordable read-only task",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            ro_start_cp = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            lineage_ro = repo / ".orchestrator" / "runs" / orchestrator.LINEAGE_STORE_NAME
+            lineage_ro.write_text('{"version": 1, "edges": [], "completed": []}\n', encoding="utf-8")
+            ro_start_cp.chmod(0o444)
+            lineage_ro.chmod(0o444)
+            try:
+                ro_start_stderr = io.StringIO()
+                with contextlib.redirect_stderr(ro_start_stderr):
+                    self.assertEqual(
+                        orchestrator.run_resume(
+                            ledger_path=ro_start_cp, max_rounds=2, runner=ok_runner, input_fn=lambda _: "n"
+                        ),
+                        0,
+                    )
+                err_txt = ro_start_stderr.getvalue()
+                self.assertIn("could not record completion for unwritable checkpoint(s)", err_txt)
+                self.assertNotIn("Retaining ", err_txt)
+            finally:
+                lineage_ro.chmod(0o644)
+                ro_start_cp.chmod(0o644)
+            for p in (repo / ".orchestrator" / "runs").glob("*.json"):
+                p.unlink()
+            if lineage_ro.exists():
+                lineage_ro.unlink()
+
+            # 16. Concurrent cross-process approvals and cleanup pruning must serialize .lineage
+            #     mutations so neither approval overwrites the other's completion record.
+            for label in ("Concurrent task 1", "Concurrent task 2"):
+                self.assertEqual(
+                    orchestrator.run_code(
+                        prompt=label,
+                        spec_path=None,
+                        verify_cmd=None,
+                        author=adapters.AgentChoice("claude"),
+                        reviewer=adapters.AgentChoice("codex"),
+                        fixer=adapters.AgentChoice("claude"),
+                        cwd=repo,
+                        max_rounds=1,
+                        runner=stop_on_review,
+                    ),
+                    1,
+                )
+            conc_a1, conc_a2 = sorted((repo / ".orchestrator" / "runs").glob("*.json"))
+            conc_a1.chmod(0o444)
+            conc_a2.chmod(0o444)
+            try:
+                before_b = {conc_a1, conc_a2}
+                self.assertEqual(orchestrator.run_resume(ledger_path=conc_a1, max_rounds=1, runner=stop_on_review), 1)
+                conc_b1 = next(iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - before_b))
+                before_b2 = {conc_a1, conc_a2, conc_b1}
+                self.assertEqual(orchestrator.run_resume(ledger_path=conc_a2, max_rounds=1, runner=stop_on_review), 1)
+                conc_b2 = next(iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - before_b2))
+
+                worker_code = (
+                    "import pathlib, sys, time\n"
+                    f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
+                    "import adapters, orchestrator\n"
+                    "orig_save = orchestrator._save_lineage_store\n"
+                    "def slow_save(runs_dir, store):\n"
+                    "    time.sleep(0.15)\n"
+                    "    return orig_save(runs_dir, store)\n"
+                    "orchestrator._save_lineage_store = slow_save\n"
+                    "def ok_runner(agent, role, prompt, run_cwd, **kw):\n"
+                    "    return adapters.RunResult(agent.label(), [], 0, 0.1, '', structured={'approved': True, 'summary': 'ok', 'blocking': [], 'non_blocking': []})\n"
+                    "rc = orchestrator.run_resume(ledger_path=pathlib.Path(sys.argv[1]), max_rounds=2, runner=ok_runner, input_fn=lambda _: 'y')\n"
+                    "raise SystemExit(rc)\n"
+                )
+                p1 = subprocess.Popen(
+                    [sys.executable, "-c", worker_code, str(conc_b1)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                p2 = subprocess.Popen(
+                    [sys.executable, "-c", worker_code, str(conc_b2)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                out1, err1 = p1.communicate(timeout=20)
+                out2, err2 = p2.communicate(timeout=20)
+                self.assertEqual(p1.returncode, 0, err1 or out1)
+                self.assertEqual(p2.returncode, 0, err2 or out2)
+
+                # Both intermediate/approved ledgers were cleaned up; both read-only ancestors remain closed.
+                self.assertEqual(
+                    sorted((repo / ".orchestrator" / "runs").glob("*.json")),
+                    sorted([conc_a1, conc_a2]),
+                )
+                for anc in (conc_a1, conc_a2):
+                    with self.assertRaisesRegex(ValueError, "already completed"):
+                        orchestrator.run_resume(ledger_path=anc, runner=should_not_run)
+                self.assertFalse(resume_called)
+            finally:
+                conc_a1.chmod(0o644)
+                conc_a2.chmod(0o644)
+            # Still closed after restoring write permission to both ancestors
+            for anc in (conc_a1, conc_a2):
+                with self.assertRaisesRegex(ValueError, "already completed"):
+                    orchestrator.run_resume(ledger_path=anc, runner=should_not_run)
+            self.assertFalse(resume_called)
+            for p in (repo / ".orchestrator" / "runs").glob("*.json"):
+                p.unlink()
+
+            # 17. Temporarily unreadable checkpoint (mode 0000): an unrelated cleanup must skip
+            #     pruning when the checkpoint scan is incomplete so restoring read permission
+            #     still blocks resuming the completed checkpoint.
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Temporarily unreadable task",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            unrd_a = next((repo / ".orchestrator" / "runs").glob("*.json"))
+            unrd_a.chmod(0o444)
+            try:
+                self.assertEqual(orchestrator.run_resume(ledger_path=unrd_a, max_rounds=1, runner=stop_on_review), 1)
+                unrd_b = next(iter(set((repo / ".orchestrator" / "runs").glob("*.json")) - {unrd_a}))
+                self.assertEqual(
+                    orchestrator.run_resume(
+                        ledger_path=unrd_b, max_rounds=2, runner=ok_runner, input_fn=lambda _: "y"
+                    ),
+                    0,
+                )
+                # Make completed checkpoint temporarily unreadable before an unrelated run cleans up.
+                unrd_a.chmod(0o000)
+                self.assertEqual(
+                    orchestrator.run_code(
+                        prompt="Unrelated cleanup run",
+                        spec_path=None,
+                        verify_cmd=None,
+                        author=adapters.AgentChoice("claude"),
+                        reviewer=adapters.AgentChoice("codex"),
+                        fixer=adapters.AgentChoice("claude"),
+                        cwd=repo,
+                        max_rounds=1,
+                        runner=ok_runner,
+                        input_fn=lambda _: "y",
+                    ),
+                    0,
+                )
+            finally:
+                unrd_a.chmod(0o644)
+            # Restoring read permission must still find the preserved completion entry.
+            with self.assertRaisesRegex(ValueError, "already completed"):
+                orchestrator.run_resume(ledger_path=unrd_a, runner=should_not_run)
+            self.assertFalse(resume_called)
+            unrd_a.unlink()
+
+            # 18. Lock failures (e.g. flock ENOLCK) must abort .lineage updates and pruning
+            #     without touching .lineage, and route through persistence-failure handling.
+            if orchestrator.fcntl is not None:
+                import errno as _errno
+
+                enolck_err = OSError(_errno.ENOLCK, "No locks available")
+                runs_dir_lock = repo / ".orchestrator" / "runs"
+                lineage_lock_file = runs_dir_lock / orchestrator.LINEAGE_STORE_NAME
+                self.assertEqual(
+                    orchestrator.run_code(
+                        prompt="ENOLCK ancestor task",
+                        spec_path=None,
+                        verify_cmd=None,
+                        author=adapters.AgentChoice("claude"),
+                        reviewer=adapters.AgentChoice("codex"),
+                        fixer=adapters.AgentChoice("claude"),
+                        cwd=repo,
+                        max_rounds=1,
+                        runner=stop_on_review,
+                    ),
+                    1,
+                )
+                lock_a = next(runs_dir_lock.glob("*.json"))
+                self.assertEqual(orchestrator.run_resume(ledger_path=lock_a, max_rounds=1, runner=stop_on_review), 1)
+                lock_b = next(iter(set(runs_dir_lock.glob("*.json")) - {lock_a}))
+                snapshot_before_enolck = lineage_lock_file.read_bytes()
+
+                # Direct lineage mutators and pruner must refuse to modify .lineage on ENOLCK
+                with mock.patch("orchestrator.fcntl.flock", side_effect=enolck_err):
+                    self.assertFalse(
+                        orchestrator._record_lineage_edge(
+                            runs_dir_lock,
+                            parent_run_id="p1",
+                            parent_digest="a" * 64,
+                            child_run_id="c1",
+                            child_digest="b" * 64,
+                        )
+                    )
+                    self.assertFalse(
+                        orchestrator._record_lineage_completions(
+                            runs_dir_lock,
+                            [("p1", "a" * 64)],
+                            completed_by_run_id="c1",
+                            completed_by_ledger="c1.json",
+                            finished_at="20261218T000000Z",
+                        )
+                    )
+                    orchestrator._prune_lineage_store(runs_dir_lock)
+                self.assertEqual(lineage_lock_file.read_bytes(), snapshot_before_enolck)
+
+                # Full resume approval on read-only ancestor with ENOLCK routes to fallback retention
+                lock_a.chmod(0o444)
+                try:
+                    enolck_stderr = io.StringIO()
+                    with (
+                        mock.patch("orchestrator.fcntl.flock", side_effect=enolck_err),
+                        contextlib.redirect_stderr(enolck_stderr),
+                    ):
+                        self.assertEqual(
+                            orchestrator.run_resume(
+                                ledger_path=lock_b, max_rounds=2, runner=ok_runner, input_fn=lambda _: "y"
+                            ),
+                            0,
+                        )
+                    self.assertIn("Retaining ", enolck_stderr.getvalue())
+                    self.assertEqual(lineage_lock_file.read_bytes(), snapshot_before_enolck)
+                    with self.assertRaisesRegex(ValueError, "already completed"):
+                        orchestrator.run_resume(ledger_path=lock_a, runner=should_not_run)
+                    self.assertFalse(resume_called)
+                finally:
+                    lock_a.chmod(0o644)
+                for p in runs_dir_lock.glob("*.json"):
+                    p.unlink()
+                if lineage_lock_file.exists():
+                    lineage_lock_file.unlink()
+
+            # 19. Write-only or corrupt .lineage store must be preserved (never overwritten with
+            #     an empty store) so earlier completion records survive until read permission is restored.
+            runs_dir_wo = repo / ".orchestrator" / "runs"
+            lineage_wo = runs_dir_wo / orchestrator.LINEAGE_STORE_NAME
+            self.assertEqual(
+                orchestrator.run_code(
+                    prompt="Earlier completed task",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    max_rounds=1,
+                    runner=stop_on_review,
+                ),
+                1,
+            )
+            wo_a1 = next(runs_dir_wo.glob("*.json"))
+            wo_a1.chmod(0o444)
+            try:
+                self.assertEqual(orchestrator.run_resume(ledger_path=wo_a1, max_rounds=1, runner=stop_on_review), 1)
+                wo_b1 = next(iter(set(runs_dir_wo.glob("*.json")) - {wo_a1}))
+                self.assertEqual(
+                    orchestrator.run_resume(
+                        ledger_path=wo_b1, max_rounds=2, runner=ok_runner, input_fn=lambda _: "y"
+                    ),
+                    0,
+                )
+                saved_lineage_bytes = lineage_wo.read_bytes()
+
+                # Start a second independent stopped checkpoint, then make .lineage write-only (0200).
+                self.assertEqual(
+                    orchestrator.run_code(
+                        prompt="Second task while lineage write-only",
+                        spec_path=None,
+                        verify_cmd=None,
+                        author=adapters.AgentChoice("claude"),
+                        reviewer=adapters.AgentChoice("codex"),
+                        fixer=adapters.AgentChoice("claude"),
+                        cwd=repo,
+                        max_rounds=1,
+                        runner=stop_on_review,
+                    ),
+                    1,
+                )
+                wo_a2 = next(iter(set(runs_dir_wo.glob("*.json")) - {wo_a1}))
+                lineage_wo.chmod(0o200)
+                try:
+                    # Resuming either wo_a1 (completed) or wo_a2 while .lineage is unreadable
+                    # must stop before dispatching any agents.
+                    for cp in (wo_a1, wo_a2):
+                        with self.assertRaisesRegex(ValueError, "Cannot verify completion status"):
+                            orchestrator.run_resume(ledger_path=cp, runner=should_not_run)
+                    wo_cli_err = io.StringIO()
+                    with (
+                        mock.patch("orchestrator.run_agent", side_effect=should_not_run),
+                        contextlib.redirect_stderr(wo_cli_err),
+                    ):
+                        self.assertEqual(orchestrator.main(["resume", str(wo_a1)]), 2)
+                    self.assertIn("Cannot verify completion status", wo_cli_err.getvalue())
+                    self.assertFalse(resume_called)
+                finally:
+                    lineage_wo.chmod(0o644)
+
+                # If .lineage becomes write-only mid-run during wo_a2's review, approval + cleanup
+                # must still preserve .lineage verbatim so wo_a1 remains closed once readable again.
+                def chmod_lineage_write_only_then_approve(agent, role, prompt, run_cwd, **kw):
+                    lineage_wo.chmod(0o200)
+                    return ok_runner(agent, role, prompt, run_cwd, **kw)
+
+                try:
+                    self.assertEqual(
+                        orchestrator.run_resume(
+                            ledger_path=wo_a2,
+                            max_rounds=2,
+                            runner=chmod_lineage_write_only_then_approve,
+                            input_fn=lambda _: "y",
+                        ),
+                        0,
+                    )
+                finally:
+                    lineage_wo.chmod(0o644)
+                # .lineage was preserved verbatim and still blocks resuming wo_a1!
+                self.assertEqual(lineage_wo.read_bytes(), saved_lineage_bytes)
+                with self.assertRaisesRegex(ValueError, "already completed"):
+                    orchestrator.run_resume(ledger_path=wo_a1, runner=should_not_run)
+                self.assertFalse(resume_called)
+
+                # Corrupt / unparseable .lineage must block resume upfront AND abort updates/pruning.
+                corrupt_bytes = b"{not valid json"
+                lineage_wo.write_bytes(corrupt_bytes)
+                with self.assertRaisesRegex(ValueError, "Cannot verify completion status"):
+                    orchestrator.run_resume(ledger_path=wo_a1, runner=should_not_run)
+                self.assertFalse(resume_called)
+                self.assertFalse(
+                    orchestrator._record_lineage_edge(
+                        runs_dir_wo,
+                        parent_run_id="p1",
+                        parent_digest="a" * 64,
+                        child_run_id="c1",
+                        child_digest="b" * 64,
+                    )
+                )
+                self.assertFalse(
+                    orchestrator._record_lineage_completions(
+                        runs_dir_wo,
+                        [("p1", "a" * 64)],
+                        completed_by_run_id="c1",
+                        completed_by_ledger="c1.json",
+                        finished_at="20261218T000000Z",
+                    )
+                )
+                orchestrator._prune_lineage_store(runs_dir_wo)
+                self.assertEqual(lineage_wo.read_bytes(), corrupt_bytes)
+
+                # Malformed completion or edge entry inside otherwise valid JSON must be rejected
+                # in strict mode before dispatch or update (never silently dropped).
+                malformed_completed = (
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "edges": [],
+                            "completed": [{"run_id": "bad", "digest": "not-a-sha256", "completed_by_run_id": "x"}],
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                lineage_wo.write_bytes(malformed_completed)
+                with self.assertRaisesRegex(ValueError, "Malformed lineage store completed entry"):
+                    orchestrator.run_resume(ledger_path=wo_a1, runner=should_not_run)
+                self.assertFalse(resume_called)
+                self.assertFalse(
+                    orchestrator._record_lineage_completions(
+                        runs_dir_wo,
+                        [("p1", "a" * 64)],
+                        completed_by_run_id="c1",
+                        completed_by_ledger="c1.json",
+                        finished_at="20261218T000000Z",
+                    )
+                )
+                orchestrator._prune_lineage_store(runs_dir_wo)
+                self.assertEqual(lineage_wo.read_bytes(), malformed_completed)
+
+                malformed_edge = (
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "edges": [{"parent_run_id": "p", "parent_digest": "short", "child_run_id": "c", "child_digest": "b" * 64}],
+                            "completed": [],
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                lineage_wo.write_bytes(malformed_edge)
+                with self.assertRaisesRegex(ValueError, "Malformed lineage store edge entry"):
+                    orchestrator.run_resume(ledger_path=wo_a1, runner=should_not_run)
+                self.assertFalse(resume_called)
+                self.assertFalse(
+                    orchestrator._record_lineage_edge(
+                        runs_dir_wo,
+                        parent_run_id="p1",
+                        parent_digest="a" * 64,
+                        child_run_id="c1",
+                        child_digest="b" * 64,
+                    )
+                )
+                self.assertEqual(lineage_wo.read_bytes(), malformed_edge)
+
+                # Missing or null `completed` / `edges` in an existing .lineage must be rejected in strict mode,
+                # and missing `run_id` / `parent_run_id` keys must be rejected while explicit null remains valid.
+                for bad_payload, err_pat in (
+                    ({"version": 1, "edges": [], "completed": None}, "Malformed lineage store completed entries"),
+                    ({"version": 1, "edges": []}, "Malformed lineage store completed entries"),
+                    ({"version": 1, "edges": None, "completed": []}, "Malformed lineage store edges"),
+                    ({"version": 1, "completed": []}, "Malformed lineage store edges"),
+                    (
+                        {
+                            "version": 1,
+                            "edges": [],
+                            "completed": [{"digest": "a" * 64, "completed_by_run_id": "x"}],
+                        },
+                        "Malformed lineage store completed entry",
+                    ),
+                    (
+                        {
+                            "version": 1,
+                            "edges": [{"parent_digest": "a" * 64, "child_run_id": "c", "child_digest": "b" * 64}],
+                            "completed": [],
+                        },
+                        "Malformed lineage store edge entry",
+                    ),
+                ):
+                    raw_bad = (json.dumps(bad_payload) + "\n").encode("utf-8")
+                    lineage_wo.write_bytes(raw_bad)
+                    with self.assertRaisesRegex(ValueError, err_pat):
+                        orchestrator.run_resume(ledger_path=wo_a1, runner=should_not_run)
+                    self.assertFalse(resume_called)
+                    self.assertFalse(
+                        orchestrator._record_lineage_completions(
+                            runs_dir_wo,
+                            [("p1", "a" * 64)],
+                            completed_by_run_id="c1",
+                            completed_by_ledger="c1.json",
+                            finished_at="20261218T000000Z",
+                        )
+                    )
+                    self.assertEqual(lineage_wo.read_bytes(), raw_bad)
+
+                # Explicit null `run_id` and `parent_run_id` remain valid in strict mode (legacy checkpoints).
+                explicit_null_payload = {
+                    "version": 1,
+                    "edges": [
+                        {
+                            "parent_run_id": None,
+                            "parent_digest": "a" * 64,
+                            "child_run_id": "c1",
+                            "child_digest": "b" * 64,
+                        }
+                    ],
+                    "completed": [
+                        {"run_id": None, "digest": "a" * 64, "completed_by_run_id": "c1"}
+                    ],
+                }
+                lineage_wo.write_text(json.dumps(explicit_null_payload) + "\n", encoding="utf-8")
+                loaded_null = orchestrator._load_lineage_store(runs_dir_wo, strict=True)
+                self.assertEqual(len(loaded_null["edges"]), 1)
+                self.assertIsNone(loaded_null["edges"][0]["parent_run_id"])
+                self.assertEqual(len(loaded_null["completed"]), 1)
+                self.assertIsNone(loaded_null["completed"][0]["run_id"])
+
+                # Non-regular .lineage file (named pipe / FIFO) must be rejected without blocking.
+                if hasattr(orchestrator.os, "mkfifo"):
+                    lineage_wo.unlink()
+                    orchestrator.os.mkfifo(lineage_wo)
+                    fifo_err = io.StringIO()
+                    with (
+                        mock.patch("orchestrator.run_agent", side_effect=should_not_run),
+                        contextlib.redirect_stderr(fifo_err),
+                    ):
+                        self.assertEqual(
+                            orchestrator.main(["resume", str(wo_a1), "--dry-run"]),
+                            2,
+                        )
+                    self.assertIn("not a regular file", fifo_err.getvalue())
+                    self.assertFalse(resume_called)
+                    self.assertFalse(
+                        orchestrator._record_lineage_completions(
+                            runs_dir_wo,
+                            [("p1", "a" * 64)],
+                            completed_by_run_id="c1",
+                            completed_by_ledger="c1.json",
+                            finished_at="20261218T000000Z",
+                        )
+                    )
+                    orchestrator._prune_lineage_store(runs_dir_wo)
+                    self.assertTrue(orchestrator.stat.S_ISFIFO(lineage_wo.lstat().st_mode))
+            finally:
+                wo_a1.chmod(0o644)
+                if lineage_wo.exists() or lineage_wo.is_symlink():
+                    try:
+                        if orchestrator.stat.S_ISREG(lineage_wo.lstat().st_mode):
+                            lineage_wo.chmod(0o644)
+                    except OSError:
+                        pass
+                    lineage_wo.unlink()
+            for p in runs_dir_wo.glob("*.json"):
+                p.unlink()
 
     def test_reviewer_session_reuse_default_and_fresh_reviewer_flag(self) -> None:
         reject = {
