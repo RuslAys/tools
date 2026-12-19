@@ -2,17 +2,17 @@
 
 ## Project Structure
 
-- `orchestrator/orchestrator.py` is the CLI entry point and implements the `spec`, `code`, `review`, and `resume` workflows.
-- `orchestrator/adapters.py` handles subprocess integration and response parsing for Claude, Codex, and Antigravity (`agy`). The sibling `turn.schema.json` and `verdict.schema.json` define structured agent responses.
-- `orchestrator/test_orchestrator.py` covers the adapters and workflow loops. See `orchestrator/README.md` for CLI examples and `.agents/skills/orchestrator/SKILL.md` for the agent workflow.
+- `review-loop/review_loop.py` is the CLI entry point and implements the `spec`, `code`, `review`, and `resume` workflows.
+- `review-loop/adapters.py` handles subprocess integration and response parsing for Claude, Codex, and Antigravity (`agy`). The sibling `turn.schema.json` and `verdict.schema.json` define structured agent responses.
+- `review-loop/test_review_loop.py` covers the adapters and workflow loops. See `review-loop/README.md` for CLI examples and `.agents/skills/review-loop/SKILL.md` for the agent workflow.
 
 ## Local Development
 
 Use Python 3.10+ and Git. The CLI runs directly from source with the Python standard library. Live runs require the selected agent CLIs on `PATH`.
 
-- `python3 orchestrator/orchestrator.py --help` lists the available subcommands and options.
-- `python3 orchestrator/orchestrator.py spec "Add retry backoff" --out specs/retry.md --dry-run` previews the planned agent commands without launching them.
-- `python3 -m unittest discover -s orchestrator -v` runs the full unit suite from the repository root.
+- `python3 review-loop/review_loop.py --help` lists the available subcommands and options.
+- `python3 review-loop/review_loop.py spec "Add retry backoff" --out specs/retry.md --dry-run` previews the planned agent commands without launching them.
+- `python3 -m unittest discover -s review-loop -v` runs the full unit suite from the repository root.
 
 ## Coding Style
 
@@ -24,4 +24,4 @@ Use `unittest.TestCase` and descriptive `test_<behavior>` methods. Mock agent ca
 
 ## Commits and Pull Requests
 
-This checkout has no commit history to establish a convention. Use short, imperative subjects such as `Fix resume after a usage limit`. In the pull request, summarize the behavior change, list the verification commands and results, and link any related issue. Include sample terminal output when the CLI output changes. Keep local `.orchestrator/runs/` ledgers out of commits.
+This checkout has no commit history to establish a convention. Use short, imperative subjects such as `Fix resume after a usage limit`. In the pull request, summarize the behavior change, list the verification commands and results, and link any related issue. Include sample terminal output when the CLI output changes. Keep local `.review-loop/runs/` ledgers out of commits.

@@ -573,7 +573,7 @@ def run_agent(
 
     # shortcut: uses --output-format json (waits for completion) instead of live stream-json UI;
     # upgrade to stream-json line parsing if you want real-time tool-call progress in the terminal.
-    with tempfile.TemporaryDirectory(prefix="orch-") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="review-loop-") as tmpdir:
         tmp_path = Path(tmpdir)
         codex_out = tmp_path / "codex_last_message.txt" if agent.name == "codex" else None
         effective_prompt = prompt

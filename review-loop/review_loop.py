@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal multi-agent orchestrator for spec writing, coding, and review loops."""
+"""Minimal multi-agent review loop for spec writing, coding, and review workflows."""
 
 from __future__ import annotations
 
@@ -45,12 +45,12 @@ _UNSET = object()
 
 VERDICT_SCHEMA = Path(__file__).resolve().parent / "verdict.schema.json"
 TURN_SCHEMA = Path(__file__).resolve().parent / "turn.schema.json"
-DEFAULT_PROJECT_FILE = Path(".orchestrator") / "project.md"
+DEFAULT_PROJECT_FILE = Path(".review-loop") / "project.md"
 GIT_RUN_EXCLUDE_PATHSPECS = (
     "--",
     ".",
-    ":(exclude).orchestrator/runs",
-    ":(glob,exclude)**/.orchestrator/runs/**",
+    ":(exclude).review-loop/runs",
+    ":(glob,exclude)**/.review-loop/runs/**",
 )
 MAX_INLINE_DIFF_CHARS = 16_000
 MAX_HUMAN_ROUNDS = 10
@@ -99,7 +99,7 @@ def _load_project_context(
     project_text: str | None = None,
     project_file: Path | None = None,
 ) -> tuple[str, Path | None]:
-    """Build project context from explicit flags or <cwd>/.orchestrator/project.md."""
+    """Build project context from explicit flags or <cwd>/.review-loop/project.md."""
     sections = [f"Working directory: `{cwd}`"]
     if extra_dirs:
         dirs_list = ", ".join(f"`{d}`" for d in extra_dirs)
@@ -265,7 +265,7 @@ def _collect_git_context(
         return "(Not a git repository; inspect workspace files directly.)"
 
     # Repo discovery succeeded; fail loudly if git status itself fails (e.g. corrupt index).
-    # Exclude .orchestrator/runs so run ledgers never appear in review diffs or untracked lists.
+    # Exclude .review-loop/runs so run ledgers never appear in review diffs or untracked lists.
     status = _git_require(
         cwd, ["status", "--short", "--untracked-files=all", *GIT_RUN_EXCLUDE_PATHSPECS], strip=False
     )
@@ -415,7 +415,7 @@ def _run_verify(cmd: str, cwd: Path, timeout_s: float) -> tuple[bool, str]:
 
 
 class RunLedger:
-    """Persists step history to .orchestrator/runs/<id>.json after every turn."""
+    """Persists step history to .review-loop/runs/<id>.json after every turn."""
 
     def __init__(
         self,
@@ -428,7 +428,7 @@ class RunLedger:
     ):
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         run_id = uuid.uuid4().hex[:8]
-        self.path = cwd / ".orchestrator" / "runs" / f"{ts}-{run_id}-{task_kind}-{_slugify(label)}.json"
+        self.path = cwd / ".review-loop" / "runs" / f"{ts}-{run_id}-{task_kind}-{_slugify(label)}.json"
         self.data: dict[str, Any] = {
             "run_id": run_id,
             "started_at": ts,
@@ -830,14 +830,14 @@ def _is_sha256_hex(value: Any) -> bool:
 
 
 def _checkpoint_lineage_digest(data: dict[str, Any]) -> str:
-    """Stable SHA-256 digest of a checkpoint excluding mutable orchestration-tracking fields."""
+    """Stable SHA-256 digest of a checkpoint excluding mutable run-tracking fields."""
     stable = {k: v for k, v in data.items() if k not in _MUTABLE_LEDGER_FIELDS}
     canonical = json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
 
 
 def _load_lineage_store(runs_dir: Path, *, strict: bool = False) -> dict[str, Any]:
-    """Load the orchestrator-managed lineage/completion store from runs_dir/.lineage.
+    """Load the review-loop-managed lineage/completion store from runs_dir/.lineage.
 
     When strict=True, an empty store is initialized only when the file is absent;
     any symlink, non-regular file (e.g. FIFO/named pipe), read error, or parse/schema
@@ -1257,8 +1257,8 @@ def _build_verified_lineage_graph(
 ]:
     """Build directed verified (parent -> child) and (child -> parent) adjacency maps.
 
-    Every edge requires orchestrator-recorded forward evidence: either an entry in the
-    orchestrator-managed lineage store (.lineage) or a direct mutual link where the child's
+    Every edge requires review-loop-recorded forward evidence: either an entry in the
+    review-loop-managed lineage store (.lineage) or a direct mutual link where the child's
     own run_id appears in the parent's `resumed_by` list and the child links to the parent's
     exact (run_id, lineage_digest) with matching workflow lineage.
     """
@@ -3401,7 +3401,7 @@ def run_resume(
     raw_decisions = meta.get("approved_decisions", [])
     approved_decisions = [str(d) for d in raw_decisions if isinstance(d, str) and d.strip()] if isinstance(raw_decisions, list) else []
 
-    runs_dir_resolved = (cwd / ".orchestrator" / "runs").resolve()
+    runs_dir_resolved = (cwd / ".review-loop" / "runs").resolve()
     is_local_checkpoint = (
         resolved_ledger.parent == runs_dir_resolved
         and resolved_ledger.suffix == ".json"
@@ -3583,7 +3583,7 @@ def _add_common_flags(p: argparse.ArgumentParser, *, with_loop: bool) -> None:
         "--project-file",
         type=Path,
         default=None,
-        help="Path to project context file (default: <dir>/.orchestrator/project.md if present)",
+        help="Path to project context file (default: <dir>/.review-loop/project.md if present)",
     )
     p.add_argument("--timeout", type=int, default=600, help="Per-step timeout in seconds")
     p.add_argument("--dry-run", action="store_true", help="Print plan without executing agent CLIs")
@@ -3652,8 +3652,8 @@ def _add_common_flags(p: argparse.ArgumentParser, *, with_loop: bool) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="orchestrator",
-        description="Multi-agent spec/code/review orchestrator (claude, codex, agy).",
+        prog="review-loop",
+        description="Multi-agent spec/code/review loop CLI (claude, codex, agy).",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -3680,7 +3680,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_flags(p_rev, with_loop=False)
 
     p_res = sub.add_parser("resume", help="Rerun a stopped spec/code run from a saved ledger")
-    p_res.add_argument("ledger", type=Path, help="Path to .orchestrator/runs/<run>.json")
+    p_res.add_argument("ledger", type=Path, help="Path to .review-loop/runs/<run>.json")
     p_res.add_argument("--max-rounds", type=int, default=None, help="New max review/fix rounds (>=1)")
     p_res.add_argument("--author", default=None, help="Optional author agent[:model] override")
     p_res.add_argument("--author-effort", default=None, help="Optional author reasoning effort override")

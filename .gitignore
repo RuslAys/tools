@@ -1,8 +1,8 @@
 __pycache__/
 **/__pycache__/
 *.py[cod]
-.orchestrator/runs/
-**/.orchestrator/runs/
+.review-loop/runs/
+**/.review-loop/runs/
 .DS_Store
 .venv/
 .vscode/
