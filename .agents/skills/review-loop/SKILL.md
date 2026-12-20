@@ -29,23 +29,23 @@ REVIEW_LOOP=review-loop/review_loop.py
 
 # Spec + review/fix loop
 python3 "$REVIEW_LOOP" spec "<task>" --out specs/<name>.md \
-  --dir <repo> --author claude --reviewer codex --max-rounds 6
+  --dir <repo> --author claude --reviewer codex --max-rounds 6 --non-interactive
 
 # Code + optional verify gate + review/fix loop (optionally reusing a prior spec/author session)
 python3 "$REVIEW_LOOP" code "<task>" --spec specs/<name>.md \
   --dir <repo> --verify "<test cmd>" \
-  --author claude [--author-session <session-id>] --reviewer codex --max-rounds 6
+  --author claude [--author-session <session-id>] --reviewer codex --max-rounds 6 --non-interactive
 
 # Start review/fix loop directly on an already-started session (skips author; sends fixes back to --session)
 python3 "$REVIEW_LOOP" code "<task>" --dir <repo> \
   --session <session-id> [--base <git-ref>] \
-  --fixer claude --reviewer codex --max-rounds 6
+  --fixer claude --reviewer codex --max-rounds 6 --non-interactive
 
 # One-shot read-only review
 python3 "$REVIEW_LOOP" review --dir <repo> --reviewer codex
 
-# Resume stopped run with new limit or swapped agent
-python3 "$REVIEW_LOOP" resume <ledger.json> [--max-rounds N] [--author A] [--author-effort E] [--reviewer R] [--reviewer-effort E] [--fixer F] [--fixer-effort E] [--fresh-reviewer | --no-fresh-reviewer] [--fresh-fixer | --no-fresh-fixer]
+# Resume stopped run with new limit or swapped agent (omit --non-interactive in an interactive terminal to answer a needs_human prompt)
+python3 "$REVIEW_LOOP" resume <ledger.json> [--max-rounds N] [--author A] [--author-effort E] [--reviewer R] [--reviewer-effort E] [--fixer F] [--fixer-effort E] [--fresh-reviewer | --no-fresh-reviewer] [--fresh-fixer | --no-fresh-fixer] --non-interactive
 ```
 
 ## 3. Manage Outcomes and Recovery
@@ -57,11 +57,12 @@ Run the command and inspect both the exit code and the saved ledger in `<dir>/.r
 | `0` | `approved` | Report completion (target file/diff summary, rounds taken, and the saved run file path(s)). Do **not** delete the run file(s) automatically—ask the user if they want to delete them, and only remove the finished run file(s) (and `.review-loop/runs/` / `.review-loop/` if empty) after the user agrees. |
 | `1` | `max_rounds_exceeded` or `verify_failed` | Summarize the remaining blocking issues (or failing verify tail) from `[human-decision]` and present the printed `resume <ledger> --max-rounds <N>` command. Ask the user whether to rerun, raise `--max-rounds`, or swap `--fixer`/`--reviewer`. |
 | `2` | `usage_limit_exceeded` | Report the exhausted agent and `[usage-limit]` detail. Present the printed `resume <ledger> --author/--reviewer/--fixer <alt>` (or `review --reviewer <alt>`) command and ask the user before switching agents. Resuming continues from the exhausted actor (author, fixer with its pending findings, or reviewer; in `code` runs with `--verify`, the verification gate runs before retrying a verification-triggered fixer or reviewer, skipping the fixer if verification now passes and routing failures to the fixer first). |
-| `2` | `needs_human` | In non-TTY shells `review-loop` stops cleanly instead of hanging. Read the agent's questions from the output/ledger, ask the user in chat (remind them not to paste secrets—run login/auth commands separately), then rerun or resume once answered. |
+| `2` | `needs_human` | With `--non-interactive` (or in non-TTY shells), `review-loop` stops cleanly instead of hanging. Read the agent's questions from the output/ledger and present them to the user (remind them not to paste secrets—run login/auth commands separately). Because answering in chat does not pass a reply into the CLI (and resuming with `--non-interactive` exits `2` again), tell the user to run `resume <ledger>` in an interactive terminal without `--non-interactive` to enter their reply. |
 | `2` | `failed` | Read `steps[-1]["error"]` in the ledger (e.g., verify timeout, malformed JSON, corrupt Git repo, invalid `--base`, oversized `agy` prompt). Report the root cause and fix preconditions before retrying. |
 
 ## 4. Guardrails
 
+- **Pass `--non-interactive` in agent/background shells**: tool runners often allocate a PTY (`isatty() == True`), which would otherwise block waiting for stdin on approval cleanup (`Delete finished run file(s)? [y/N]:`) or `needs_human` prompts and prevent background completion notifications. When recovering from `needs_human`, omit `--non-interactive` and have the user run `resume <ledger>` in an interactive terminal to supply their answer.
 - **No concurrent edits**: never edit files in `--dir` or `--add-dir` while `review_loop.py` is running.
 - **No blind retries**: ask the user before re-running after `max_rounds_exceeded`, `usage_limit_exceeded`, or verification timeouts.
 - **No secrets in prompts/flags**: never pass passwords, API keys, or tokens via `--project`, prompts, or CLI flags; instruct the user to authenticate in a separate shell.

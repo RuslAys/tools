@@ -1784,6 +1784,7 @@ def _finish_approved_run(
     *,
     resumed_ledger: Path | None,
     input_fn: Callable[[str], str] | None,
+    non_interactive: bool = False,
     expected_identities: dict[Path, tuple[str | None, str | None]] | None = None,
     retain_for_unwritable: Sequence[Path] = (),
     unrecordable_checkpoints: Sequence[Path] = (),
@@ -1816,6 +1817,10 @@ def _finish_approved_run(
 
     prompt_text = "Delete finished run file(s)? [y/N]: "
     out_stream: Any = sys.stderr
+    if non_interactive:
+        rm_cmd = shlex.join(["rm", "--", *(str(p) for p in targets)])
+        _log(f"Suggested cleanup (if no longer needed): {rm_cmd}")
+        return
     if input_fn is None:
         out_stream = _interactive_output_stream() if _is_interactive_stdin() else None
         if out_stream is None:
@@ -1893,9 +1898,14 @@ def _print_verdict(round_num: int, max_rounds: int, verdict: dict[str, Any]) -> 
         _log(f"  {idx}.{loc} {item['issue']} -> {item['suggested_fix']}")
 
 
-def _build_rerun_command(ledger_path: Path, new_max_rounds: int) -> str:
+def _build_rerun_command(
+    ledger_path: Path, new_max_rounds: int, *, non_interactive: bool = False
+) -> str:
     script = Path(__file__).resolve()
-    return shlex.join(["python3", str(script), "resume", str(ledger_path), "--max-rounds", str(new_max_rounds)])
+    argv = ["python3", str(script), "resume", str(ledger_path), "--max-rounds", str(new_max_rounds)]
+    if non_interactive:
+        argv.append("--non-interactive")
+    return shlex.join(argv)
 
 
 def _alternative_agents(failed_name: str, prefer_avoid: str | None = None) -> list[str]:
@@ -1915,6 +1925,7 @@ def _print_usage_limit_handoff(
     fixer: AgentChoice,
     ledger_path: Path,
     dry_run: bool,
+    non_interactive: bool = False,
 ) -> None:
     if step_name.startswith("review-"):
         alts = _alternative_agents(failed_agent.name, prefer_avoid=author.name)
@@ -1937,10 +1948,11 @@ def _print_usage_limit_handoff(
     script = str(Path(__file__).resolve())
     _log(f"  Ledger: {ledger_path}")
     _log("  Rerun with another agent:")
-    primary = shlex.join(["python3", script, "resume", str(ledger_path), *flag_builder(alts[0])])
+    ni_flags = ["--non-interactive"] if non_interactive else []
+    primary = shlex.join(["python3", script, "resume", str(ledger_path), *flag_builder(alts[0]), *ni_flags])
     _log(f"    {primary}")
     if len(alts) > 1:
-        alt_cmd = shlex.join(["python3", script, "resume", str(ledger_path), *flag_builder(alts[1])])
+        alt_cmd = shlex.join(["python3", script, "resume", str(ledger_path), *flag_builder(alts[1]), *ni_flags])
         _log(f"    (or: {alt_cmd})")
 
 
@@ -1992,6 +2004,7 @@ def _print_limit_handoff(
     verdict: dict[str, Any] | None = None,
     verify_cmd: str | None = None,
     verify_output: str | None = None,
+    non_interactive: bool = False,
 ) -> None:
     suggested = max_rounds + 2
     _log(f"\n[human-decision] Stopped after {max_rounds} review round(s) — what's left:")
@@ -2018,7 +2031,7 @@ def _print_limit_handoff(
         return
     _log(f"  Ledger: {ledger_path}")
     _log("  Rerun the review loop with a new limit:")
-    _log(f"    {_build_rerun_command(ledger_path, suggested)}")
+    _log(f"    {_build_rerun_command(ledger_path, suggested, non_interactive=non_interactive)}")
 
 
 def _step_record(
@@ -2094,7 +2107,11 @@ def _format_decisions_block(decisions: list[str]) -> str:
 
 
 def _prompt_human(
-    agent_label: str, turn: dict[str, Any], input_fn: Callable[[str], str] | None
+    agent_label: str,
+    turn: dict[str, Any],
+    input_fn: Callable[[str], str] | None,
+    *,
+    non_interactive: bool = False,
 ) -> tuple[str | None, str | None]:
     """Prompt user for a private reply and an optional approved decision summary to share."""
     _log(f"\n[{agent_label}] Needs your input:")
@@ -2103,6 +2120,9 @@ def _prompt_human(
     for idx, q in enumerate(turn["questions"], 1):
         _log(f"  {idx}. {q}")
     _log("  (Do not paste secrets/tokens here; complete any auth/login in another shell and confirm.)")
+
+    if non_interactive:
+        return None, None
 
     if input_fn is None:
         if not _is_interactive_stdin():
@@ -2166,6 +2186,7 @@ def _run_interactive_step(
     dry_run: bool = False,
     runner: Callable[..., RunResult] = run_agent,
     input_fn: Callable[[str], str] | None = None,
+    non_interactive: bool = False,
     max_human_rounds: int = MAX_HUMAN_ROUNDS,
 ) -> tuple[RunResult | None, str | None]:
     """Run an author/fixer step, relaying needs_human questions to the terminal until done."""
@@ -2178,7 +2199,9 @@ def _run_interactive_step(
 
     def _collect_human_turn(turn: dict[str, Any], human_idx: int) -> None:
         nonlocal current_prompt, current_private_input, continuation_ctx
-        reply, approved_summary = _prompt_human(agent.label(), turn, input_fn)
+        reply, approved_summary = _prompt_human(
+            agent.label(), turn, input_fn, non_interactive=non_interactive
+        )
         if reply is None:
             sid_hint = f" (resume manually with session_id={current_resume})" if current_resume else ""
             raise HumanInputRequired(
@@ -2423,6 +2446,7 @@ def _run_fixer_step(
     dry_run: bool,
     runner: Callable[..., RunResult],
     input_fn: Callable[[str], str] | None,
+    non_interactive: bool = False,
 ) -> tuple[RunResult | None, str | None]:
     """Run a fixer turn, reusing one session across rounds unless fresh_fixer is set."""
     requested_session = None if fresh_fixer else fixer_session
@@ -2445,6 +2469,7 @@ def _run_fixer_step(
             dry_run=dry_run,
             runner=runner,
             input_fn=input_fn,
+            non_interactive=non_interactive,
         )
     except RuntimeError as exc:
         if (
@@ -2489,6 +2514,7 @@ def _run_fixer_step(
                 dry_run=dry_run,
                 runner=runner,
                 input_fn=input_fn,
+                non_interactive=non_interactive,
             )
         else:
             raise
@@ -2519,6 +2545,7 @@ def run_spec(
     dry_run: bool = False,
     runner: Callable[..., RunResult] | None = None,
     input_fn: Callable[[str], str] | None = None,
+    non_interactive: bool = False,
     skip_author: bool = False,
     fresh_reviewer: bool = False,
     fresh_fixer: bool = False,
@@ -2729,6 +2756,7 @@ def run_spec(
                         dry_run=dry_run,
                         runner=active_runner,
                         input_fn=input_fn,
+                        non_interactive=non_interactive,
                     )
                 ledger.data["meta"]["pending_fixer_context"] = None
                 ledger.data["meta"]["fixer_project_context_stale"] = False
@@ -2806,6 +2834,7 @@ def run_spec(
                         dry_run=dry_run,
                         runner=active_runner,
                         input_fn=input_fn,
+                        non_interactive=non_interactive,
                     )
                 ledger.data["meta"]["pending_fixer_context"] = None
                 ledger.data["meta"]["fixer_project_context_stale"] = False
@@ -2841,6 +2870,7 @@ def run_spec(
                 dry_run=dry_run,
                 runner=active_runner,
                 input_fn=input_fn,
+                non_interactive=non_interactive,
             )
             if not fresh_fixer and fixer.same_session_target(author) and author_session:
                 fixer_session = author_session
@@ -2933,6 +2963,7 @@ def run_spec(
                         ledger,
                         resumed_ledger=cleanup_resumed,
                         input_fn=input_fn,
+                        non_interactive=non_interactive,
                         expected_identities=expected_identities,
                         retain_for_unwritable=retain_for_unwritable,
                         unrecordable_checkpoints=unrecordable,
@@ -2942,7 +2973,11 @@ def run_spec(
             if round_num == max_rounds:
                 ledger.finish("max_rounds_exceeded", flush=not dry_run)
                 _print_limit_handoff(
-                    max_rounds=max_rounds, ledger_path=ledger.path, dry_run=dry_run, verdict=verdict
+                    max_rounds=max_rounds,
+                    ledger_path=ledger.path,
+                    dry_run=dry_run,
+                    verdict=verdict,
+                    non_interactive=non_interactive,
                 )
                 return 1
 
@@ -2984,6 +3019,7 @@ def run_spec(
                 dry_run=dry_run,
                 runner=active_runner,
                 input_fn=input_fn,
+                non_interactive=non_interactive,
             )
             if fixer_session:
                 needs_task_context = False
@@ -3011,6 +3047,7 @@ def run_spec(
             fixer=fixer,
             ledger_path=ledger.path,
             dry_run=dry_run,
+            non_interactive=non_interactive,
         )
         raise safe_exc from None
     except Exception as exc:
@@ -3049,6 +3086,7 @@ def run_code(
     dry_run: bool = False,
     runner: Callable[..., RunResult] | None = None,
     input_fn: Callable[[str], str] | None = None,
+    non_interactive: bool = False,
     skip_author: bool = False,
     fresh_reviewer: bool = False,
     fresh_fixer: bool = False,
@@ -3371,6 +3409,7 @@ def run_code(
                             dry_run=dry_run,
                             runner=active_runner,
                             input_fn=input_fn,
+                            non_interactive=non_interactive,
                         )
                     ledger.data["meta"]["pending_fixer_turn"] = None
                     ledger.data["meta"]["pending_fixer_session"] = None
@@ -3512,6 +3551,7 @@ def run_code(
                             dry_run=dry_run,
                             runner=active_runner,
                             input_fn=input_fn,
+                            non_interactive=non_interactive,
                         )
                     ledger.data["meta"]["pending_fixer_context"] = None
                     ledger.data["meta"]["pending_fixer_verify"] = None
@@ -3548,6 +3588,7 @@ def run_code(
                 dry_run=dry_run,
                 runner=active_runner,
                 input_fn=input_fn,
+                non_interactive=non_interactive,
             )
             if not fresh_fixer and fixer.same_session_target(author) and author_session:
                 fixer_session = author_session
@@ -3577,6 +3618,7 @@ def run_code(
                             dry_run=dry_run,
                             verify_cmd=verify_cmd,
                             verify_output=output,
+                            non_interactive=non_interactive,
                         )
                         return 1
                     current_step = f"fix-verify-{round_num}"
@@ -3615,6 +3657,7 @@ def run_code(
                         dry_run=dry_run,
                         runner=active_runner,
                         input_fn=input_fn,
+                        non_interactive=non_interactive,
                     )
                     if fixer_session:
                         needs_task_context = False
@@ -3714,6 +3757,7 @@ def run_code(
                         ledger,
                         resumed_ledger=cleanup_resumed,
                         input_fn=input_fn,
+                        non_interactive=non_interactive,
                         expected_identities=expected_identities,
                         retain_for_unwritable=retain_for_unwritable,
                         unrecordable_checkpoints=unrecordable,
@@ -3723,7 +3767,11 @@ def run_code(
             if round_num == max_rounds:
                 ledger.finish("max_rounds_exceeded", flush=not dry_run)
                 _print_limit_handoff(
-                    max_rounds=max_rounds, ledger_path=ledger.path, dry_run=dry_run, verdict=verdict
+                    max_rounds=max_rounds,
+                    ledger_path=ledger.path,
+                    dry_run=dry_run,
+                    verdict=verdict,
+                    non_interactive=non_interactive,
                 )
                 return 1
 
@@ -3765,6 +3813,7 @@ def run_code(
                 dry_run=dry_run,
                 runner=active_runner,
                 input_fn=input_fn,
+                non_interactive=non_interactive,
             )
             if fixer_session:
                 needs_task_context = False
@@ -3793,6 +3842,7 @@ def run_code(
             fixer=fixer,
             ledger_path=ledger.path,
             dry_run=dry_run,
+            non_interactive=non_interactive,
         )
         raise safe_exc from None
     except Exception as exc:
@@ -3924,6 +3974,7 @@ def run_resume(
     dry_run: bool = False,
     runner: Callable[..., RunResult] | None = None,
     input_fn: Callable[[str], str] | None = None,
+    non_interactive: bool = False,
 ) -> int:
     """Resume a spec or code run from a saved ledger with new round limit or agent overrides."""
     active_runner = runner or run_agent
@@ -4260,6 +4311,7 @@ def run_resume(
             dry_run=dry_run,
             runner=active_runner,
             input_fn=input_fn,
+            non_interactive=non_interactive,
             skip_author=author_completed,
             fresh_reviewer=fresh_reviewer,
             fresh_fixer=fresh_fixer,
@@ -4312,6 +4364,7 @@ def run_resume(
         dry_run=dry_run,
         runner=active_runner,
         input_fn=input_fn,
+        non_interactive=non_interactive,
         skip_author=author_completed,
         fresh_reviewer=fresh_reviewer,
         fresh_fixer=fresh_fixer,
@@ -4431,6 +4484,11 @@ def _add_common_flags(p: argparse.ArgumentParser, *, with_loop: bool) -> None:
             action="store_true",
             help="Start a new fixer session on each fix round instead of reusing the same session",
         )
+        p.add_argument(
+            "--non-interactive",
+            action="store_true",
+            help="Disable interactive stdin prompts (stop cleanly on needs_human and keep approved run files without prompting)",
+        )
     else:
         p.add_argument(
             "--reviewer",
@@ -4492,6 +4550,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_res.add_argument("--timeout", type=int, default=600, help="Per-step timeout in seconds")
     p_res.add_argument("--dry-run", action="store_true", help="Print plan without executing agent CLIs")
+    p_res.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="Disable interactive stdin prompts (stop cleanly on needs_human and keep approved run files without prompting)",
+    )
 
     return parser
 
@@ -4518,6 +4581,7 @@ def main(argv: list[str] | None = None) -> int:
                 fresh_fixer_override=args.fresh_fixer,
                 timeout_s=args.timeout,
                 dry_run=args.dry_run,
+                non_interactive=args.non_interactive,
             )
         except UsageLimitError:
             return 2
@@ -4609,6 +4673,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_rounds=args.max_rounds,
                 timeout_s=args.timeout,
                 dry_run=args.dry_run,
+                non_interactive=args.non_interactive,
                 skip_author=skip_author,
                 fresh_reviewer=args.fresh_reviewer,
                 fresh_fixer=args.fresh_fixer,
@@ -4631,6 +4696,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_rounds=args.max_rounds,
                 timeout_s=args.timeout,
                 dry_run=args.dry_run,
+                non_interactive=args.non_interactive,
                 skip_author=skip_author,
                 fresh_reviewer=args.fresh_reviewer,
                 fresh_fixer=args.fresh_fixer,

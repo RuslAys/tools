@@ -8602,6 +8602,311 @@ class ReviewLoopTests(unittest.TestCase):
                 ],
             )
 
+    def test_non_interactive_flag_skips_prompts_even_on_tty(self) -> None:
+        approve = {"approved": True, "summary": "Good", "blocking": [], "non_blocking": []}
+        reject = {
+            "approved": False,
+            "summary": "Fix edge case",
+            "blocking": [{"location": "a.py:1", "issue": "bug", "suggested_fix": "fix"}],
+            "non_blocking": [],
+        }
+        ask_turn = {
+            "status": "needs_human",
+            "summary": "Need confirmation",
+            "questions": ["Keep legacy endpoint?"],
+        }
+
+        class _NoReadStdin:
+            def isatty(self) -> bool:
+                return True
+
+            def readline(self) -> str:
+                raise AssertionError("non-interactive run must not read stdin")
+
+        def _no_input(_prompt: str = "") -> str:
+            raise AssertionError("non-interactive run must not prompt")
+
+        # 1. Approved spec CLI run with --non-interactive under a simulated TTY exits 0 without prompting
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            spec_out = cwd / "spec.md"
+
+            def spec_ok(agent, role, prompt, run_cwd, **kw):
+                if role == "spec":
+                    spec_out.write_text("# Spec\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="s-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="r-1")
+
+            err = io.StringIO()
+            with (
+                mock.patch("review_loop.run_agent", side_effect=spec_ok),
+                mock.patch("review_loop._is_interactive_stdin", return_value=True),
+                mock.patch("review_loop._interactive_output_stream", return_value=err),
+                mock.patch("sys.stdin", _NoReadStdin()),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = review_loop.main(
+                    ["spec", "Write spec", "--out", str(spec_out), "--dir", str(cwd), "--non-interactive"]
+                )
+            self.assertEqual(rc, 0)
+            out_text = err.getvalue()
+            self.assertIn("Saved run file(s):", out_text)
+            self.assertIn("Suggested cleanup", out_text)
+            self.assertNotIn("Delete finished run file(s)?", out_text)
+            self.assertEqual(len(list((cwd / ".review-loop" / "runs").glob("*.json"))), 1)
+
+        # 2. Approved code CLI run and needs_human stop with --non-interactive under a simulated TTY,
+        #    plus verifying non_interactive is not persisted so a later interactive resume still prompts.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+
+            def code_ok(agent, role, prompt, run_cwd, **kw):
+                if role == "code":
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="c-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="r-1")
+
+            err = io.StringIO()
+            with (
+                mock.patch("review_loop.run_agent", side_effect=code_ok),
+                mock.patch("review_loop._is_interactive_stdin", return_value=True),
+                mock.patch("review_loop._interactive_output_stream", return_value=err),
+                mock.patch("sys.stdin", _NoReadStdin()),
+                contextlib.redirect_stderr(err),
+            ):
+                rc_code = review_loop.main(["code", "Update a", "--dir", str(repo), "--non-interactive"])
+            self.assertEqual(rc_code, 0)
+            self.assertIn("Suggested cleanup", err.getvalue())
+            self.assertNotIn("Delete finished run file(s)?", err.getvalue())
+            self.assertEqual(len(list((repo / ".review-loop" / "runs").glob("*.json"))), 1)
+
+            # needs_human under --non-interactive stops cleanly with exit 2 instead of calling input()
+            for p in (repo / ".review-loop" / "runs").glob("*.json"):
+                p.unlink()
+
+            def code_ask(agent, role, prompt, run_cwd, **kw):
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=ask_turn, session_id="c-ask")
+
+            err_ask = io.StringIO()
+            with (
+                mock.patch("review_loop.run_agent", side_effect=code_ask),
+                mock.patch("review_loop._is_interactive_stdin", return_value=True),
+                mock.patch("builtins.input", side_effect=_no_input),
+                contextlib.redirect_stderr(err_ask),
+            ):
+                rc_ask = review_loop.main(["code", "Ask first", "--dir", str(repo), "--non-interactive"])
+            self.assertEqual(rc_ask, 2)
+            self.assertIn("Keep legacy endpoint?", err_ask.getvalue())
+            ask_ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+            ask_data = json.loads(ask_ledger.read_text(encoding="utf-8"))
+            self.assertEqual(ask_data["status"], "needs_human")
+            self.assertNotIn("non_interactive", ask_data["meta"])
+
+            # Interactive resume (without non_interactive) still prompts and completes
+            answers = iter(["Yes, keep it", "", "n"])
+            rc_interactive = review_loop.run_resume(
+                ledger_path=ask_ledger,
+                runner=code_ok,
+                input_fn=lambda _p: next(answers),
+            )
+            self.assertEqual(rc_interactive, 0)
+
+        # 3. Approved resume CLI run with --non-interactive under a simulated TTY skips cleanup prompt
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+
+            def reject_first(agent, role, prompt, run_cwd, **kw):
+                if role == "code":
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="c-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="r-1")
+
+            rc_stop = review_loop.run_code(
+                prompt="Fix a",
+                spec_path=None,
+                verify_cmd=None,
+                author=adapters.AgentChoice("claude"),
+                reviewer=adapters.AgentChoice("codex"),
+                fixer=adapters.AgentChoice("claude"),
+                cwd=repo,
+                max_rounds=1,
+                runner=reject_first,
+            )
+            self.assertEqual(rc_stop, 1)
+            stopped_ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+
+            def approve_resume(agent, role, prompt, run_cwd, **kw):
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="r-1")
+
+            err_res = io.StringIO()
+            with (
+                mock.patch("review_loop.run_agent", side_effect=approve_resume),
+                mock.patch("review_loop._is_interactive_stdin", return_value=True),
+                mock.patch("review_loop._interactive_output_stream", return_value=err_res),
+                mock.patch("sys.stdin", _NoReadStdin()),
+                contextlib.redirect_stderr(err_res),
+            ):
+                rc_res = review_loop.main(["resume", str(stopped_ledger), "--non-interactive"])
+            self.assertEqual(rc_res, 0)
+            self.assertIn("Suggested cleanup", err_res.getvalue())
+            self.assertNotIn("Delete finished run file(s)?", err_res.getvalue())
+            self.assertEqual(len(list((repo / ".review-loop" / "runs").glob("*.json"))), 2)
+
+            # Programmatic non_interactive=True also ignores an explicit input_fn
+            with self.assertRaises(review_loop.HumanInputRequired):
+                review_loop.run_code(
+                    prompt="Ask",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    runner=lambda agent, role, prompt, run_cwd, **kw: adapters.RunResult(
+                        agent.label(), [], 0, 0.1, "", structured=ask_turn, session_id="c-2"
+                    ),
+                    input_fn=_no_input,
+                    non_interactive=True,
+                )
+
+        # 4. Generated resume commands preserve --non-interactive on max_rounds, verify_failed,
+        #    and usage_limit stops (without persisting it in ledgers), and omit it when interactive.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            spec_out = repo / "spec.md"
+
+            def code_reject(agent, role, prompt, run_cwd, **kw):
+                if role == "code":
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="c-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="r-1")
+
+            # 4a. code max_rounds_exceeded with --non-interactive
+            err_mr = io.StringIO()
+            with (
+                mock.patch("review_loop.run_agent", side_effect=code_reject),
+                contextlib.redirect_stderr(err_mr),
+            ):
+                rc_mr = review_loop.main(
+                    ["code", "Fix a", "--dir", str(repo), "--max-rounds", "1", "--non-interactive"]
+                )
+            self.assertEqual(rc_mr, 1)
+            mr_cmd_lines = [l.strip() for l in err_mr.getvalue().splitlines() if " resume " in l]
+            self.assertEqual(len(mr_cmd_lines), 1)
+            self.assertIn("--non-interactive", shlex.split(mr_cmd_lines[0]))
+
+            # 4b. code verify_failed with --non-interactive
+            err_vf = io.StringIO()
+            with (
+                mock.patch("review_loop.run_agent", side_effect=code_reject),
+                contextlib.redirect_stderr(err_vf),
+            ):
+                rc_vf = review_loop.main(
+                    [
+                        "code",
+                        "Fix a",
+                        "--dir",
+                        str(repo),
+                        "--verify",
+                        "python3 -c 'import sys; sys.exit(1)'",
+                        "--max-rounds",
+                        "1",
+                        "--non-interactive",
+                    ]
+                )
+            self.assertEqual(rc_vf, 1)
+            vf_cmd_lines = [l.strip() for l in err_vf.getvalue().splitlines() if " resume " in l]
+            self.assertEqual(len(vf_cmd_lines), 1)
+            self.assertIn("--non-interactive", shlex.split(vf_cmd_lines[0]))
+
+            # 4c. code usage_limit_exceeded with --non-interactive (both primary and alt resume commands)
+            def code_quota(agent, role, prompt, run_cwd, **kw):
+                if role == "code":
+                    (repo / "a.py").write_text("v = 3\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="c-2")
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            err_ul = io.StringIO()
+            with (
+                mock.patch("review_loop.run_agent", side_effect=code_quota),
+                contextlib.redirect_stderr(err_ul),
+            ):
+                rc_ul = review_loop.main(
+                    ["code", "Fix a", "--dir", str(repo), "--non-interactive"]
+                )
+            self.assertEqual(rc_ul, 2)
+            ul_cmd_lines = [l.strip() for l in err_ul.getvalue().splitlines() if " resume " in l]
+            self.assertEqual(len(ul_cmd_lines), 2)
+            for line in ul_cmd_lines:
+                cleaned = line.removeprefix("(or: ").removesuffix(")")
+                self.assertIn("--non-interactive", shlex.split(cleaned))
+
+            # 4d. spec max_rounds_exceeded and usage_limit_exceeded with --non-interactive
+            def spec_reject(agent, role, prompt, run_cwd, **kw):
+                if role == "spec":
+                    spec_out.write_text("# Spec\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="s-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="r-1")
+
+            err_smr = io.StringIO()
+            with (
+                mock.patch("review_loop.run_agent", side_effect=spec_reject),
+                contextlib.redirect_stderr(err_smr),
+            ):
+                rc_smr = review_loop.main(
+                    [
+                        "spec",
+                        "Write spec",
+                        "--out",
+                        str(spec_out),
+                        "--dir",
+                        str(repo),
+                        "--max-rounds",
+                        "1",
+                        "--non-interactive",
+                    ]
+                )
+            self.assertEqual(rc_smr, 1)
+            smr_cmd_lines = [l.strip() for l in err_smr.getvalue().splitlines() if " resume " in l]
+            self.assertEqual(len(smr_cmd_lines), 1)
+            self.assertIn("--non-interactive", shlex.split(smr_cmd_lines[0]))
+
+            def spec_quota(agent, role, prompt, run_cwd, **kw):
+                if role == "spec":
+                    spec_out.write_text("# Spec\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="s-2")
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            err_sul = io.StringIO()
+            with (
+                mock.patch("review_loop.run_agent", side_effect=spec_quota),
+                contextlib.redirect_stderr(err_sul),
+            ):
+                rc_sul = review_loop.main(
+                    ["spec", "Write spec", "--out", str(spec_out), "--dir", str(repo), "--non-interactive"]
+                )
+            self.assertEqual(rc_sul, 2)
+            sul_cmd_lines = [l.strip() for l in err_sul.getvalue().splitlines() if " resume " in l]
+            self.assertEqual(len(sul_cmd_lines), 2)
+            for line in sul_cmd_lines:
+                cleaned = line.removeprefix("(or: ").removesuffix(")")
+                self.assertIn("--non-interactive", shlex.split(cleaned))
+
+            # 4e. Interactive run omits --non-interactive from generated resume commands
+            err_int = io.StringIO()
+            with (
+                mock.patch("review_loop.run_agent", side_effect=code_reject),
+                contextlib.redirect_stderr(err_int),
+            ):
+                rc_int = review_loop.main(["code", "Fix a", "--dir", str(repo), "--max-rounds", "1"])
+            self.assertEqual(rc_int, 1)
+            int_cmd_lines = [l.strip() for l in err_int.getvalue().splitlines() if " resume " in l]
+            self.assertEqual(len(int_cmd_lines), 1)
+            self.assertNotIn("--non-interactive", shlex.split(int_cmd_lines[0]))
+
 
 if __name__ == "__main__":
     unittest.main()
