@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -318,6 +319,8 @@ class AdapterTests(unittest.TestCase):
     def test_usage_limit_error_detection(self) -> None:
         for msg in (
             "You've hit your limit for Claude usage. Resets at 5pm.",
+            "You've hit your 5-hour limit · resets 4:20am (Europe/Sofia)",
+            "You've reached your weekly limit. Try again tomorrow.",
             "Error: insufficient_quota - exceeded your current quota",
             "API error: RESOURCE_EXHAUSTED (status: 429)",
             "429 Too Many Requests: rate limit reached",
@@ -328,6 +331,12 @@ class AdapterTests(unittest.TestCase):
             "SyntaxError: invalid syntax on line 429",
             "AssertionError: expected 1 == 2",
             "FileNotFoundError: missing spec.md",
+            "Process reached memory limit while compiling",
+            "Reached limit of 128 worker processes",
+            "Hit limit of 1000 open files",
+            "Reached session limit of 128 concurrent connections",
+            "Reached 5-minute limit waiting for tests",
+            "Reached your daily limit of 5 retries",
         ):
             self.assertFalse(adapters.is_usage_limit_error(normal), normal)
 
@@ -2918,6 +2927,1878 @@ class ReviewLoopTests(unittest.TestCase):
             self.assertIn("[usage-limit]", err_out)
             self.assertIn("review", err_out)
             self.assertIn("--reviewer claude", err_out)
+
+    def test_resume_after_fixer_usage_limit_starts_from_fixer(self) -> None:
+        reject = {
+            "approved": False,
+            "summary": "Missing null guard",
+            "blocking": [
+                {
+                    "location": "a.py:1",
+                    "issue": "Null input crashes parser",
+                    "suggested_fix": "Check None before parsing",
+                }
+            ],
+            "non_blocking": [],
+        }
+        approve = {"approved": True, "summary": "ok", "blocking": [], "non_blocking": []}
+
+        # Case 1: code fixer hits usage limit after review-1 -> resume starts at fixer with same sessions
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+
+            def fixer_limit_runner(agent, role, prompt, run_cwd, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-1")
+                raise adapters.UsageLimitError(
+                    agent.label(), role, "You've hit your 5-hour limit · resets 4:20am"
+                )
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Guard null input",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    initial_author_session="fix-ext-1",
+                    strict_session_id="fix-ext-1",
+                    runner=fixer_limit_runner,
+                )
+
+            ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+            seen: list[tuple[str, str, str | None]] = []
+            fixer_prompts: list[str] = []
+
+            def resume_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                seen.append((agent.name, role, resume_id))
+                if role == "code":
+                    fixer_prompts.append(prompt)
+                    (repo / "a.py").write_text("v = 3\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-ext-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-1")
+
+            rc = review_loop.run_resume(ledger_path=ledger, runner=resume_runner)
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen, [("claude", "code", "fix-ext-1"), ("codex", "review", "rev-1")])
+            self.assertEqual(len(fixer_prompts), 1)
+            self.assertIn("Null input crashes parser", fixer_prompts[0])
+
+        # Case 2: verify-triggered fixer hits usage limit -> resume with swapped fixer starts at fixer
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"flag.txt": "bad\n"})
+            (repo / "flag.txt").write_text("still-bad\n", encoding="utf-8")
+            verify_cmd = (
+                f"{shlex.quote(sys.executable)} -c "
+                "\"import pathlib, sys; sys.exit(0 if pathlib.Path('flag.txt').read_text().strip() == 'ok' else 1)\""
+            )
+
+            def verify_fixer_limit_runner(agent, role, prompt, run_cwd, **kw):
+                raise adapters.UsageLimitError(agent.label(), role, "rate limit reached")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Make verify pass",
+                    spec_path=None,
+                    verify_cmd=verify_cmd,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    runner=verify_fixer_limit_runner,
+                )
+
+            ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+            seen_verify: list[tuple[str, str, str | None]] = []
+            verify_prompts: list[str] = []
+
+            def resume_verify_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                seen_verify.append((agent.name, role, resume_id))
+                if role == "code":
+                    verify_prompts.append(prompt)
+                    (repo / "flag.txt").write_text("ok\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-v1")
+
+            rc = review_loop.run_resume(
+                ledger_path=ledger, fixer_override="agy", runner=resume_verify_runner
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_verify, [("agy", "code", None), ("codex", "review", None)])
+            self.assertIn("Verification command", verify_prompts[0])
+
+        # Case 3: spec fixer hits usage limit twice across chained resumes -> still starts at fixer with findings
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            spec_file = cwd / "spec.md"
+            spec_file.write_text("# v1\n", encoding="utf-8")
+
+            def spec_limit_1(agent, role, prompt, run_cwd, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="srev-1")
+                raise adapters.UsageLimitError(agent.label(), role, "You've hit your 5-hour limit")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_spec(
+                    prompt="Specify parser",
+                    out_path=Path("spec.md"),
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=cwd,
+                    skip_author=True,
+                    initial_author_session="sfix-1",
+                    runner=spec_limit_1,
+                )
+
+            ledger1 = next((cwd / ".review-loop" / "runs").glob("*.json"))
+            seen_hop1: list[tuple[str, str, str | None]] = []
+
+            def spec_limit_2(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                seen_hop1.append((agent.name, role, resume_id))
+                raise adapters.UsageLimitError(agent.label(), role, "still at limit")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_resume(ledger_path=ledger1, runner=spec_limit_2)
+            self.assertEqual(seen_hop1, [("claude", "spec", "sfix-1")])
+
+            ledger2 = next(p for p in (cwd / ".review-loop" / "runs").glob("*.json") if p != ledger1)
+            seen_hop2: list[tuple[str, str, str | None]] = []
+            hop2_prompts: list[str] = []
+
+            def spec_finish(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                seen_hop2.append((agent.name, role, resume_id))
+                if role == "spec":
+                    hop2_prompts.append(prompt)
+                    spec_file.write_text("# v2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="sfix-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="srev-1")
+
+            rc = review_loop.run_resume(ledger_path=ledger2, runner=spec_finish)
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_hop2, [("claude", "spec", "sfix-1"), ("codex", "review", "srev-1")])
+            self.assertIn("Null input crashes parser", hop2_prompts[0])
+
+        # Case 4: legacy 'failed' ledger whose fixer error matches usage limit still starts at fixer
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+            runs_dir = repo / ".review-loop" / "runs"
+            runs_dir.mkdir(parents=True)
+            legacy_ledger = runs_dir / "legacy-5h.json"
+            legacy_ledger.write_text(
+                json.dumps(
+                    {
+                        "task": "code",
+                        "status": "failed",
+                        "meta": {
+                            "cwd": str(repo),
+                            "extra_dirs": [],
+                            "prompt": "Guard null input",
+                            "author": "claude",
+                            "reviewer": "codex",
+                            "fixer": "claude",
+                            "max_rounds": 4,
+                            "resumed_review": True,
+                            "initial_fixer_session_id": "fix-legacy-1",
+                        },
+                        "steps": [
+                            {"step": "review-1", "agent": "codex", "session_id": "rev-legacy-1", "verdict": reject},
+                            {
+                                "step": "fix-1",
+                                "agent": "claude",
+                                "error": "claude exited 1 during code step: You've hit your 5-hour limit · resets 4:20am",
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            seen_legacy: list[tuple[str, str, str | None]] = []
+
+            def resume_legacy(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                seen_legacy.append((agent.name, role, resume_id))
+                if role == "code":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-legacy-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-legacy-1")
+
+            rc = review_loop.run_resume(ledger_path=legacy_ledger, runner=resume_legacy)
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_legacy, [("claude", "code", "fix-legacy-1"), ("codex", "review", "rev-legacy-1")])
+
+        # Case 5: reusing an agy fixer session after a usage limit keeps the prompt compact
+        # (omits project, task, and already-seen approved decisions so it stays under MAX_AGY_PROMPT_BYTES),
+        # while a fresh fixer session receives full project, task, and decision context.
+        large_project = "LARGE_PROJECT_SENTINEL " + ("x" * 90_000)
+        large_decision = "DECISION_SENTINEL " + ("d" * 3_500)
+        big_reject = {
+            "approved": False,
+            "summary": "Large findings",
+            "blocking": [
+                {
+                    "location": "a.py:1",
+                    "issue": "Issue detail " + ("y" * 97_500),
+                    "suggested_fix": "Fix detail",
+                }
+            ],
+            "non_blocking": [],
+        }
+
+        # 5a: code path
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            proj_file = repo / "project.md"
+            proj_file.write_text(large_project, encoding="utf-8")
+
+            def agy_code_limit(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code" and resume_id is None:
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-c1")
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=big_reject, session_id="rev-c1")
+                self.assertLess(len(prompt.encode("utf-8")), adapters.MAX_AGY_PROMPT_BYTES)
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="TASK_SENTINEL",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("agy"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("agy"),
+                    cwd=repo,
+                    project_file=proj_file,
+                    initial_decisions=[large_decision],
+                    runner=agy_code_limit,
+                )
+            agy_code_ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+
+            # Reusing existing agy session: dry-run builds real agy command without exceeding 100KB guard
+            self.assertEqual(
+                review_loop.run_resume(ledger_path=agy_code_ledger, dry_run=True),
+                0,
+            )
+
+            # Fresh fixer receives full project, task, and decision context; reused session stays compact
+            fresh_prompts: list[str] = []
+
+            def capture_fresh_code(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    fresh_prompts.append(prompt)
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-fresh")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-c1")
+
+            compact_prompts: list[str] = []
+
+            def capture_compact_code(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    compact_prompts.append(prompt)
+                    self.assertEqual(resume_id, "agy-c1")
+                    self.assertLess(len(prompt.encode("utf-8")), adapters.MAX_AGY_PROMPT_BYTES)
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-c1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-c1")
+
+            # Verify fresh fixer gets full project context (use a distinct run_id copy so original stays unapproved)
+            fresh_copy = repo / ".review-loop" / "runs" / "copy-fresh.json"
+            copied_data = json.loads(agy_code_ledger.read_text(encoding="utf-8"))
+            copied_data["run_id"] = "copy-fresh-id"
+            fresh_copy.write_text(json.dumps(copied_data), encoding="utf-8")
+            self.assertEqual(
+                review_loop.run_resume(
+                    ledger_path=fresh_copy,
+                    fixer_override="claude",
+                    runner=capture_fresh_code,
+                ),
+                0,
+            )
+            self.assertIn("LARGE_PROJECT_SENTINEL", fresh_prompts[0])
+            self.assertIn("TASK_SENTINEL", fresh_prompts[0])
+            self.assertIn("DECISION_SENTINEL", fresh_prompts[0])
+
+            # Verify reused session stays compact and omits full project/task/decisions preamble
+            self.assertEqual(
+                review_loop.run_resume(ledger_path=agy_code_ledger, runner=capture_compact_code),
+                0,
+            )
+            self.assertNotIn("LARGE_PROJECT_SENTINEL", compact_prompts[0])
+            self.assertNotIn("TASK_SENTINEL", compact_prompts[0])
+            self.assertNotIn("DECISION_SENTINEL", compact_prompts[0])
+            self.assertIn("Issue detail", compact_prompts[0])
+
+        # 5b: spec path
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            proj_file = cwd / "project.md"
+            proj_file.write_text(large_project, encoding="utf-8")
+
+            def agy_spec_limit(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "spec" and resume_id is None:
+                    (cwd / "spec.md").write_text("# v1\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-s1")
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=big_reject, session_id="rev-s1")
+                self.assertLess(len(prompt.encode("utf-8")), adapters.MAX_AGY_PROMPT_BYTES)
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_spec(
+                    prompt="SPEC_TASK_SENTINEL",
+                    out_path=Path("spec.md"),
+                    author=adapters.AgentChoice("agy"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("agy"),
+                    cwd=cwd,
+                    project_file=proj_file,
+                    initial_decisions=[large_decision],
+                    runner=agy_spec_limit,
+                )
+            agy_spec_ledger = next((cwd / ".review-loop" / "runs").glob("*.json"))
+
+            # Reusing existing agy session: dry-run builds real agy command without exceeding 100KB guard
+            self.assertEqual(
+                review_loop.run_resume(ledger_path=agy_spec_ledger, dry_run=True),
+                0,
+            )
+
+            spec_compact_prompts: list[str] = []
+
+            def capture_compact_spec(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "spec":
+                    spec_compact_prompts.append(prompt)
+                    self.assertEqual(resume_id, "agy-s1")
+                    self.assertLess(len(prompt.encode("utf-8")), adapters.MAX_AGY_PROMPT_BYTES)
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-s1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-s1")
+
+            self.assertEqual(
+                review_loop.run_resume(ledger_path=agy_spec_ledger, runner=capture_compact_spec),
+                0,
+            )
+            self.assertNotIn("LARGE_PROJECT_SENTINEL", spec_compact_prompts[0])
+            self.assertNotIn("SPEC_TASK_SENTINEL", spec_compact_prompts[0])
+            self.assertNotIn("DECISION_SENTINEL", spec_compact_prompts[0])
+            self.assertIn("Issue detail", spec_compact_prompts[0])
+
+        # Case 6: attached --session preserves full task/project context when the FIRST fixer attempt
+        # hits a usage limit, and switches to compact prompt once a fix has completed in that session.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+
+            def attached_first_limit(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-att")
+                raise adapters.UsageLimitError(agent.label(), role, "You've hit your 5-hour limit")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="ATTACHED_TASK_DESC",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    project_text="ATTACHED_PROJ_CTX",
+                    skip_author=True,
+                    initial_author_session="ext-first-1",
+                    strict_session_id="ext-first-1",
+                    runner=attached_first_limit,
+                )
+            att_ledger1 = next((repo / ".review-loop" / "runs").glob("*.json"))
+
+            # First retry ALSO hits limit -> still sent full task/project context
+            hop1_prompts: list[str] = []
+
+            def attached_retry_limit(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                self.assertEqual(role, "code")
+                self.assertEqual(resume_id, "ext-first-1")
+                hop1_prompts.append(prompt)
+                raise adapters.UsageLimitError(agent.label(), role, "still limited")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_resume(ledger_path=att_ledger1, runner=attached_retry_limit)
+            self.assertIn("ATTACHED_PROJ_CTX", hop1_prompts[0])
+            self.assertIn("ATTACHED_TASK_DESC", hop1_prompts[0])
+
+            # Second retry succeeds on fix-resume (still full context), then review-1 rejects and
+            # fix-1 hits limit -> third retry must use COMPACT prompt (omitting task/project context).
+            att_ledger2 = next(p for p in (repo / ".review-loop" / "runs").glob("*.json") if p != att_ledger1)
+            hop2_prompts: list[str] = []
+            hop2_fix_count = 0
+
+            def attached_fix1_then_fix2_limit(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                nonlocal hop2_fix_count
+                if role == "code":
+                    hop2_fix_count += 1
+                    hop2_prompts.append(prompt)
+                    if hop2_fix_count == 1:
+                        return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="ext-first-1")
+                    raise adapters.UsageLimitError(agent.label(), role, "second limit")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-att")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_resume(ledger_path=att_ledger2, runner=attached_fix1_then_fix2_limit)
+            self.assertIn("ATTACHED_PROJ_CTX", hop2_prompts[0])
+            self.assertIn("ATTACHED_TASK_DESC", hop2_prompts[0])
+            self.assertNotIn("ATTACHED_PROJ_CTX", hop2_prompts[1])
+
+            att_ledger3 = next(
+                p for p in (repo / ".review-loop" / "runs").glob("*.json") if p not in (att_ledger1, att_ledger2)
+            )
+            hop3_prompts: list[str] = []
+
+            def attached_finish_compact(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    self.assertEqual(resume_id, "ext-first-1")
+                    hop3_prompts.append(prompt)
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="ext-first-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-att")
+
+            self.assertEqual(review_loop.run_resume(ledger_path=att_ledger3, runner=attached_finish_compact), 0)
+            self.assertNotIn("ATTACHED_PROJ_CTX", hop3_prompts[0])
+            self.assertNotIn("ATTACHED_TASK_DESC", hop3_prompts[0])
+            self.assertIn("Null input crashes parser", hop3_prompts[0])
+
+        # Case 7: multiline verification retry prompt matches original byte-for-byte at exact 100KB cap
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"flag.txt": "bad\n"})
+            (repo / "flag.txt").write_text("still-bad\n", encoding="utf-8")
+            verify_cmd = (
+                f"{shlex.quote(sys.executable)} -c '\n"
+                "import pathlib, sys\n"
+                "ok = pathlib.Path(\"flag.txt\").read_text().strip() == \"ok\"\n"
+                "print(\"ERR:\" + (\"z\" * 500) if not ok else \"ok\")\n"
+                "sys.exit(0 if ok else 1)\n"
+                "'"
+            )
+            orig_verify_prompts: list[str] = []
+
+            def probe_verify_prompt(agent, role, prompt, run_cwd, **kw):
+                orig_verify_prompts.append(prompt)
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Verify task",
+                    spec_path=None,
+                    verify_cmd=verify_cmd,
+                    author=adapters.AgentChoice("agy"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("agy"),
+                    cwd=repo,
+                    project_text="P",
+                    skip_author=True,
+                    runner=probe_verify_prompt,
+                )
+            pad_len = adapters.MAX_AGY_PROMPT_BYTES - len(orig_verify_prompts[0].encode("utf-8"))
+            self.assertGreater(pad_len, 0)
+            for old_ledger in (repo / ".review-loop" / "runs").glob("*.json"):
+                old_ledger.unlink()
+
+            near_limit_prompts: list[str] = []
+
+            def limit_near_cap(agent, role, prompt, run_cwd, **kw):
+                near_limit_prompts.append(prompt)
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Verify task",
+                    spec_path=None,
+                    verify_cmd=verify_cmd,
+                    author=adapters.AgentChoice("agy"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("agy"),
+                    cwd=repo,
+                    project_text="P" + ("p" * pad_len),
+                    skip_author=True,
+                    runner=limit_near_cap,
+                )
+            self.assertEqual(len(near_limit_prompts[0].encode("utf-8")), adapters.MAX_AGY_PROMPT_BYTES)
+            verify_cap_ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+
+            # Real agy command builder (dry_run=True) must accept the retried multiline verification prompt
+            self.assertEqual(review_loop.run_resume(ledger_path=verify_cap_ledger, dry_run=True), 0)
+
+            resumed_verify_prompts: list[str] = []
+
+            def capture_verify_resume(agent, role, prompt, run_cwd, **kw):
+                if role == "code":
+                    resumed_verify_prompts.append(prompt)
+                    (repo / "flag.txt").write_text("ok\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-v1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-vcap")
+
+            self.assertEqual(review_loop.run_resume(ledger_path=verify_cap_ledger, runner=capture_verify_resume), 0)
+            self.assertEqual(resumed_verify_prompts[0], near_limit_prompts[0])
+
+        # Case 8: malformed fixer turn JSON mentioning "rate limit" is NOT treated as usage limit on resume
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+
+            def malformed_turn_runner(agent, role, prompt, run_cwd, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-m1")
+                (repo / "a.py").write_text("v = 3\n", encoding="utf-8")
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured={"status": "done", "summary": "Added rate limit coverage", "questions": "invalid"},
+                    session_id="fix-m1",
+                )
+
+            with self.assertRaises(RuntimeError):
+                review_loop.run_code(
+                    prompt="Add rate limit coverage",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    runner=malformed_turn_runner,
+                )
+            malformed_ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+            seen_after_malformed: list[tuple[str, str]] = []
+
+            def resume_after_malformed(agent, role, prompt, run_cwd, **kw):
+                seen_after_malformed.append((agent.name, role))
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-m1")
+
+            self.assertEqual(review_loop.run_resume(ledger_path=malformed_ledger, runner=resume_after_malformed), 0)
+            self.assertEqual(seen_after_malformed, [("codex", "review")])
+
+        # Case 9: manual fix before resume makes verification pass -> resume skips fixer and runs review directly
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"flag.txt": "bad\n", "count.txt": "0\n"})
+            (repo / "flag.txt").write_text("still-bad\n", encoding="utf-8")
+            verify_cmd = (
+                f"{shlex.quote(sys.executable)} -c "
+                "\"import pathlib, sys; c = pathlib.Path('count.txt'); "
+                "c.write_text(str(int(c.read_text().strip()) + 1)); "
+                "sys.exit(0 if pathlib.Path('flag.txt').read_text().strip() == 'ok' else 1)\""
+            )
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Manual verify fix",
+                    spec_path=None,
+                    verify_cmd=verify_cmd,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    runner=lambda agent, role, *a, **kw: (_ for _ in ()).throw(
+                        adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+                    ),
+                )
+            manual_ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+            self.assertEqual((repo / "count.txt").read_text().strip(), "1")
+
+            # User manually fixes workspace so verification now passes before resuming
+            (repo / "flag.txt").write_text("ok\n", encoding="utf-8")
+            seen_manual: list[tuple[str, str]] = []
+
+            def resume_after_manual_fix(agent, role, prompt, run_cwd, **kw):
+                seen_manual.append((agent.name, role))
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-man")
+
+            self.assertEqual(review_loop.run_resume(ledger_path=manual_ledger, runner=resume_after_manual_fix), 0)
+            # Fixer was NOT invoked, verification ran once on resume (not twice), and reviewer approved
+            self.assertEqual(seen_manual, [("codex", "review")])
+            self.assertEqual((repo / "count.txt").read_text().strip(), "2")
+
+        # Case 10: quota stop while processing a human reply on a verification-triggered fixer
+        # reruns --verify before restoring the pending question (passing fresh diagnostics to the
+        # existing fixer session if still failing, or skipping both prompt and fixer if passing).
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"flag.txt": "initial\n", "count.txt": "0\n"})
+            (repo / "flag.txt").write_text("FAIL_DIAG_1\n", encoding="utf-8")
+            verify_cmd = (
+                f"{shlex.quote(sys.executable)} -c "
+                "\"import pathlib, sys; c = pathlib.Path('count.txt'); "
+                "c.write_text(str(int(c.read_text().strip()) + 1)); "
+                "v = pathlib.Path('flag.txt').read_text().strip(); "
+                "print(v); sys.exit(0 if v == 'ok' else 1)\""
+            )
+            fix_calls_10 = 0
+
+            def verify_needs_human_then_limit(agent, role, prompt, run_cwd, **kw):
+                nonlocal fix_calls_10
+                fix_calls_10 += 1
+                if fix_calls_10 == 1:
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured={"status": "needs_human", "summary": "Need choice", "questions": ["Proceed?"]},
+                        session_id="fix-hr-1",
+                    )
+                raise adapters.UsageLimitError(agent.label(), role, "You've hit your 5-hour limit")
+
+            answers = iter(["yes", ""])
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Fix verify with human reply",
+                    spec_path=None,
+                    verify_cmd=verify_cmd,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    runner=verify_needs_human_then_limit,
+                    input_fn=lambda _: next(answers),
+                )
+            hr_ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+            self.assertEqual((repo / "count.txt").read_text().strip(), "1")
+
+            # 10a: verification still fails with a NEW diagnostic -> existing fixer session receives fresh diagnostic
+            (repo / "flag.txt").write_text("FAIL_DIAG_2\n", encoding="utf-8")
+            still_fail_copy = repo / ".review-loop" / "runs" / "hr-still-fail.json"
+            hr_data = json.loads(hr_ledger.read_text(encoding="utf-8"))
+            hr_data["run_id"] = "hr-still-fail-id"
+            still_fail_copy.write_text(json.dumps(hr_data), encoding="utf-8")
+            seen_10a: list[tuple[str, str]] = []
+            prompts_10a: list[str] = []
+            prompted_10a = 0
+
+            def input_10a(_: str) -> str:
+                nonlocal prompted_10a
+                prompted_10a += 1
+                return "yes" if prompted_10a == 1 else ""
+
+            def runner_10a(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                seen_10a.append((agent.name, role))
+                if role == "code":
+                    self.assertEqual(resume_id, "fix-hr-1")
+                    prompts_10a.append(prompt)
+                    (repo / "flag.txt").write_text("ok\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-hr-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-10a")
+
+            self.assertEqual(
+                review_loop.run_resume(ledger_path=still_fail_copy, runner=runner_10a, input_fn=input_10a),
+                0,
+            )
+            self.assertEqual(seen_10a, [("claude", "code"), ("codex", "review")])
+            self.assertGreaterEqual(prompted_10a, 1)
+            self.assertIn("FAIL_DIAG_2", prompts_10a[0])
+            # 1 (initial) + 1 (verify-resume failed) + 1 (verify-1 after fix-resume passed) = 3
+            self.assertEqual((repo / "count.txt").read_text().strip(), "3")
+
+            # 10b: user already fixed workspace manually -> resume reruns verify, skips question & fixer, goes to review
+            self.assertEqual((repo / "flag.txt").read_text().strip(), "ok")
+            seen_10b: list[tuple[str, str]] = []
+
+            def should_not_prompt_fixer(prompt_text: str) -> str:
+                if "Delete" in prompt_text:
+                    return "n"
+                raise AssertionError(f"Should not prompt fixer question once verification passes: {prompt_text}")
+
+            def runner_10b(agent, role, prompt, run_cwd, **kw):
+                seen_10b.append((agent.name, role))
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-10b")
+
+            self.assertEqual(
+                review_loop.run_resume(ledger_path=hr_ledger, runner=runner_10b, input_fn=should_not_prompt_fixer),
+                0,
+            )
+            self.assertEqual(seen_10b, [("codex", "review")])
+            # Only one verify run on resume (count 3 -> 4), no duplicate verify before review-1
+            self.assertEqual((repo / "count.txt").read_text().strip(), "4")
+
+        # Case 11: verification checkpoint survives a needs_human pause -> quota stop on reply -> third resume
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"flag.txt": "bad\n", "count.txt": "0\n"})
+            (repo / "flag.txt").write_text("still-bad\n", encoding="utf-8")
+            verify_cmd = (
+                f"{shlex.quote(sys.executable)} -c "
+                "\"import pathlib, sys; c = pathlib.Path('count.txt'); "
+                "c.write_text(str(int(c.read_text().strip()) + 1)); "
+                "sys.exit(0 if pathlib.Path('flag.txt').read_text().strip() == 'ok' else 1)\""
+            )
+
+            # Run 1: verify fails -> fixer asks human -> user quits (needs_human)
+            with self.assertRaises(review_loop.HumanInputRequired):
+                review_loop.run_code(
+                    prompt="Multi-hop verify checkpoint",
+                    spec_path=None,
+                    verify_cmd=verify_cmd,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    runner=lambda agent, role, *a, **kw: adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured={"status": "needs_human", "summary": "Confirm", "questions": ["Proceed?"]},
+                        session_id="fix-hop-1",
+                    ),
+                    input_fn=lambda _: "q",
+                )
+            hop1_ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+
+            # Run 2: resume submits human reply -> hits usage limit
+            ans_hop2 = iter(["yes", ""])
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_resume(
+                    ledger_path=hop1_ledger,
+                    runner=lambda agent, role, *a, **kw: (_ for _ in ()).throw(
+                        adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+                    ),
+                    input_fn=lambda _: next(ans_hop2),
+                )
+            hop2_ledger = next(p for p in (repo / ".review-loop" / "runs").glob("*.json") if p != hop1_ledger)
+
+            # User manually fixes workspace before Run 3 -> verification passes, skips prompt & fixer
+            (repo / "flag.txt").write_text("ok\n", encoding="utf-8")
+            seen_hop3: list[tuple[str, str]] = []
+
+            def no_fixer_prompt_hop3(prompt_text: str) -> str:
+                if "Delete" in prompt_text:
+                    return "n"
+                raise AssertionError(f"Unexpected fixer prompt: {prompt_text}")
+
+            def runner_hop3(agent, role, prompt, run_cwd, **kw):
+                seen_hop3.append((agent.name, role))
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-hop3")
+
+            self.assertEqual(
+                review_loop.run_resume(ledger_path=hop2_ledger, runner=runner_hop3, input_fn=no_fixer_prompt_hop3),
+                0,
+            )
+            self.assertEqual(seen_hop3, [("codex", "review")])
+            # 1 (Run 1 verify-1) + 1 (Run 3 verify-resume) = 2
+            self.assertEqual((repo / "count.txt").read_text().strip(), "2")
+
+        # Case 12: pausing again at restored question after quota stop preserves verify requirement on next resume
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"flag.txt": "bad\n", "count.txt": "0\n"})
+            (repo / "flag.txt").write_text("still-bad\n", encoding="utf-8")
+            verify_cmd = (
+                f"{shlex.quote(sys.executable)} -c "
+                "\"import pathlib, sys; c = pathlib.Path('count.txt'); "
+                "c.write_text(str(int(c.read_text().strip()) + 1)); "
+                "sys.exit(0 if pathlib.Path('flag.txt').read_text().strip() == 'ok' else 1)\""
+            )
+            calls_12 = 0
+
+            def run1_reply_quota(agent, role, *a, **kw):
+                nonlocal calls_12
+                calls_12 += 1
+                if calls_12 == 1:
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured={"status": "needs_human", "summary": "Confirm", "questions": ["Proceed?"]},
+                        session_id="fix-12",
+                    )
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            ans_12 = iter(["yes", ""])
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Pause after quota verify",
+                    spec_path=None,
+                    verify_cmd=verify_cmd,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    runner=run1_reply_quota,
+                    input_fn=lambda _: next(ans_12),
+                )
+            ledger_12_1 = next((repo / ".review-loop" / "runs").glob("*.json"))
+
+            # Run 2: verify-resume still fails -> restores question -> user pauses ('q')
+            with self.assertRaises(review_loop.HumanInputRequired):
+                review_loop.run_resume(
+                    ledger_path=ledger_12_1,
+                    runner=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not invoke agent on quit")),
+                    input_fn=lambda _: "q",
+                )
+            ledger_12_2 = next(p for p in (repo / ".review-loop" / "runs").glob("*.json") if p != ledger_12_1)
+            self.assertEqual((repo / "count.txt").read_text().strip(), "2")
+
+            # User fixes workspace manually before Run 3 -> verify-resume must still run and skip prompt & fixer
+            (repo / "flag.txt").write_text("ok\n", encoding="utf-8")
+            seen_12_3: list[tuple[str, str]] = []
+
+            def no_fixer_prompt_12(prompt_text: str) -> str:
+                if "Delete" in prompt_text:
+                    return "n"
+                raise AssertionError(f"Unexpected fixer prompt: {prompt_text}")
+
+            def runner_12_3(agent, role, prompt, run_cwd, **kw):
+                seen_12_3.append((agent.name, role))
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-12")
+
+            self.assertEqual(
+                review_loop.run_resume(ledger_path=ledger_12_2, runner=runner_12_3, input_fn=no_fixer_prompt_12),
+                0,
+            )
+            self.assertEqual(seen_12_3, [("codex", "review")])
+            self.assertEqual((repo / "count.txt").read_text().strip(), "3")
+
+        # Case 13: editing --project-file after quota stop sends updated project instructions to reused fixer
+        for mode in ("code", "spec"):
+            with tempfile.TemporaryDirectory() as tmp:
+                base_dir = Path(tmp) / "proj"
+                if mode == "code":
+                    self._init_git_repo(base_dir, {"a.py": "v = 1\n"})
+                else:
+                    base_dir.mkdir(parents=True)
+                proj_file = base_dir / "project.md"
+                proj_file.write_text("OLD_PROJ_RULE\n", encoding="utf-8")
+
+                def run_then_limit(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                    if role == mode and resume_id is None:
+                        if mode == "code":
+                            (base_dir / "a.py").write_text("v = 2\n", encoding="utf-8")
+                        else:
+                            (base_dir / "spec.md").write_text("# v1\n", encoding="utf-8")
+                        return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="reuse-13")
+                    if role == "review":
+                        return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-13")
+                    raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+                with self.assertRaises(adapters.UsageLimitError):
+                    if mode == "code":
+                        review_loop.run_code(
+                            prompt="Task 13",
+                            spec_path=None,
+                            verify_cmd=None,
+                            author=adapters.AgentChoice("claude"),
+                            reviewer=adapters.AgentChoice("codex"),
+                            fixer=adapters.AgentChoice("claude"),
+                            cwd=base_dir,
+                            project_file=proj_file,
+                            runner=run_then_limit,
+                        )
+                    else:
+                        review_loop.run_spec(
+                            prompt="Task 13",
+                            out_path=Path("spec.md"),
+                            author=adapters.AgentChoice("claude"),
+                            reviewer=adapters.AgentChoice("codex"),
+                            fixer=adapters.AgentChoice("claude"),
+                            cwd=base_dir,
+                            project_file=proj_file,
+                            runner=run_then_limit,
+                        )
+
+                ledger_13 = next((base_dir / ".review-loop" / "runs").glob("*.json"))
+                proj_file.write_text("NEW_PROJ_RULE\n", encoding="utf-8")
+                resumed_fix_prompts_13: list[str] = []
+
+                def capture_updated_proj(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                    if role == mode:
+                        self.assertEqual(resume_id, "reuse-13")
+                        resumed_fix_prompts_13.append(prompt)
+                        return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="reuse-13")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-13")
+
+                self.assertEqual(review_loop.run_resume(ledger_path=ledger_13, runner=capture_updated_proj), 0)
+                self.assertEqual(len(resumed_fix_prompts_13), 1)
+                self.assertIn("NEW_PROJ_RULE", resumed_fix_prompts_13[0])
+
+        # Case 14: editing a 90KB --project-file on an agy quota retry passes the file by reference
+        # so the prompt stays under MAX_AGY_PROMPT_BYTES instead of failing before launch.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            proj_file = repo / "project.md"
+            proj_file.write_text("OLD_90K_RULE " + ("x" * 90_000), encoding="utf-8")
+            med_reject = {
+                "approved": False,
+                "summary": "Medium findings",
+                "blocking": [
+                    {
+                        "location": "a.py:1",
+                        "issue": "Medium issue " + ("y" * 12_000),
+                        "suggested_fix": "Fix it",
+                    }
+                ],
+                "non_blocking": [],
+            }
+
+            def agy_edit_proj_limit(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code" and resume_id is None:
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-14")
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=med_reject, session_id="rev-14")
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Task 14",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("agy"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("agy"),
+                    cwd=repo,
+                    project_file=proj_file,
+                    runner=agy_edit_proj_limit,
+                )
+            ledger_14 = next((repo / ".review-loop" / "runs").glob("*.json"))
+            proj_file.write_text("EDITED_90K_RULE " + ("x" * 90_000), encoding="utf-8")
+
+            # Real agy command builder (dry_run=True) must succeed without exceeding 100KB guard
+            self.assertEqual(review_loop.run_resume(ledger_path=ledger_14, dry_run=True), 0)
+
+            prompts_14: list[str] = []
+
+            def capture_14(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    self.assertEqual(resume_id, "agy-14")
+                    self.assertLess(len(prompt.encode("utf-8")), adapters.MAX_AGY_PROMPT_BYTES)
+                    prompts_14.append(prompt)
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-14")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-14")
+
+            self.assertEqual(review_loop.run_resume(ledger_path=ledger_14, runner=capture_14), 0)
+            self.assertIn(str(proj_file.resolve()), prompts_14[0])
+            self.assertNotIn("EDITED_90K_RULE", prompts_14[0])
+
+        # Case 15: updated --project-file reaches a reused fixer waiting on a human-reply quota retry
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+            proj_file = repo / "project.md"
+            proj_file.write_text("REPLY_OLD_PROJ\n", encoding="utf-8")
+            calls_15 = 0
+
+            def reply_quota_15(agent, role, prompt, run_cwd, **kw):
+                nonlocal calls_15
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-15")
+                calls_15 += 1
+                if calls_15 == 1:
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured={"status": "needs_human", "summary": "Confirm", "questions": ["Proceed?"]},
+                        session_id="fix-15",
+                    )
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            ans_15_1 = iter(["yes", ""])
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Task 15",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    project_file=proj_file,
+                    skip_author=True,
+                    runner=reply_quota_15,
+                    input_fn=lambda _: next(ans_15_1),
+                )
+            ledger_15 = next((repo / ".review-loop" / "runs").glob("*.json"))
+            proj_file.write_text("REPLY_UPDATED_PROJ\n", encoding="utf-8")
+            prompts_15: list[str] = []
+            ans_15_2 = iter(["yes", "", "n"])
+
+            def capture_15(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    self.assertEqual(resume_id, "fix-15")
+                    prompts_15.append(prompt)
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-15")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-15")
+
+            self.assertEqual(
+                review_loop.run_resume(ledger_path=ledger_15, runner=capture_15, input_fn=lambda _: next(ans_15_2)),
+                0,
+            )
+            self.assertIn("REPLY_UPDATED_PROJ", prompts_15[0])
+
+        # Case 16: first question during a verification quota retry preserves verify requirement after pause
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"flag.txt": "bad\n", "count.txt": "0\n"})
+            (repo / "flag.txt").write_text("still-bad\n", encoding="utf-8")
+            verify_cmd = (
+                f"{shlex.quote(sys.executable)} -c "
+                "\"import pathlib, sys; c = pathlib.Path('count.txt'); "
+                "c.write_text(str(int(c.read_text().strip()) + 1)); "
+                "sys.exit(0 if pathlib.Path('flag.txt').read_text().strip() == 'ok' else 1)\""
+            )
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Task 16",
+                    spec_path=None,
+                    verify_cmd=verify_cmd,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    runner=lambda agent, role, *a, **kw: (_ for _ in ()).throw(
+                        adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+                    ),
+                )
+            ledger_16_1 = next((repo / ".review-loop" / "runs").glob("*.json"))
+
+            # Run 2: verify-resume still fails -> fixer asks its FIRST question -> user pauses ('q')
+            with self.assertRaises(review_loop.HumanInputRequired):
+                review_loop.run_resume(
+                    ledger_path=ledger_16_1,
+                    runner=lambda agent, role, *a, **kw: adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured={"status": "needs_human", "summary": "First Q", "questions": ["Proceed?"]},
+                        session_id="fix-16",
+                    ),
+                    input_fn=lambda _: "q",
+                )
+            ledger_16_2 = next(p for p in (repo / ".review-loop" / "runs").glob("*.json") if p != ledger_16_1)
+            self.assertEqual((repo / "count.txt").read_text().strip(), "2")
+
+            # User manually fixes workspace before Run 3 -> verify-resume passes, skips prompt & fixer
+            (repo / "flag.txt").write_text("ok\n", encoding="utf-8")
+            seen_16: list[tuple[str, str]] = []
+
+            def no_prompt_16(prompt_text: str) -> str:
+                if "Delete" in prompt_text:
+                    return "n"
+                raise AssertionError(f"Unexpected fixer prompt: {prompt_text}")
+
+            self.assertEqual(
+                review_loop.run_resume(
+                    ledger_path=ledger_16_2,
+                    runner=lambda agent, role, *a, **kw: (
+                        seen_16.append((agent.name, role))
+                        or adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-16")
+                    ),
+                    input_fn=no_prompt_16,
+                ),
+                0,
+            )
+            self.assertEqual(seen_16, [("codex", "review")])
+            self.assertEqual((repo / "count.txt").read_text().strip(), "3")
+
+        # Case 17: verification timeout during verify-resume preserves pending_fixer_turn for the next resume
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"flag.txt": "bad\n"})
+            (repo / "flag.txt").write_text("still-bad\n", encoding="utf-8")
+            verify_cmd = (
+                f"{shlex.quote(sys.executable)} -c "
+                "\"import pathlib, sys; sys.exit(0 if pathlib.Path('flag.txt').read_text().strip() == 'ok' else 1)\""
+            )
+            calls_17 = 0
+
+            def run1_17(agent, role, *a, **kw):
+                nonlocal calls_17
+                calls_17 += 1
+                if calls_17 == 1:
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured={"status": "needs_human", "summary": "Need answer", "questions": ["Pick A or B?"]},
+                        session_id="fix-17",
+                    )
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            ans_17_1 = iter(["A", ""])
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Task 17",
+                    spec_path=None,
+                    verify_cmd=verify_cmd,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    runner=run1_17,
+                    input_fn=lambda _: next(ans_17_1),
+                )
+            ledger_17_1 = next((repo / ".review-loop" / "runs").glob("*.json"))
+
+            # Run 2: verify-resume times out before restoring the pending question
+            with mock.patch(
+                "review_loop._run_verify", side_effect=RuntimeError("Verification command timed out after 5s")
+            ):
+                with self.assertRaises(RuntimeError):
+                    review_loop.run_resume(
+                        ledger_path=ledger_17_1,
+                        runner=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not run agent")),
+                    )
+            ledger_17_2 = next(p for p in (repo / ".review-loop" / "runs").glob("*.json") if p != ledger_17_1)
+
+            # Run 3: verification still fails (without timing out) -> MUST restore pending question & collect answer
+            prompted_17: list[str] = []
+            seen_17: list[tuple[str, str, str | None]] = []
+            ans_17_3 = iter(["A", "", "n"])
+
+            def input_17(prompt_text: str) -> str:
+                prompted_17.append(prompt_text)
+                return next(ans_17_3)
+
+            def runner_17(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                seen_17.append((agent.name, role, resume_id))
+                if role == "code":
+                    (repo / "flag.txt").write_text("ok\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-17")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-17")
+
+            self.assertEqual(
+                review_loop.run_resume(ledger_path=ledger_17_2, runner=runner_17, input_fn=input_17),
+                0,
+            )
+            self.assertEqual(seen_17, [("claude", "code", "fix-17"), ("codex", "review", None)])
+            self.assertGreaterEqual(len(prompted_17), 2)
+
+        # Case 18: agy retries stay <= 100KB even at exact 100,000-byte cap after a project edit,
+        # and with --fresh-fixer (replacing inline project file with path reference while keeping task & decisions).
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            proj_file = repo / "project.md"
+            proj_file.write_text("OLD_18_RULE " + ("x" * 90_000), encoding="utf-8")
+
+            # 18a: exact 100,000-byte compact retry + 1-line edit to project.md
+            probe_compact: list[str] = []
+
+            def probe_18a(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code" and resume_id is None:
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-18a")
+                if role == "review":
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured={
+                            "approved": False,
+                            "summary": "S",
+                            "blocking": [{"location": "a.py:1", "issue": "Y", "suggested_fix": "F"}],
+                            "non_blocking": [],
+                        },
+                        session_id="rev-18a",
+                    )
+                probe_compact.append(prompt)
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="TASK_18A",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("agy"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("agy"),
+                    cwd=repo,
+                    project_file=proj_file,
+                    runner=probe_18a,
+                )
+            pad_18a = adapters.MAX_AGY_PROMPT_BYTES - len(probe_compact[0].encode("utf-8"))
+            self.assertGreater(pad_18a, 0)
+            for old_l in (repo / ".review-loop" / "runs").glob("*.json"):
+                old_l.unlink()
+
+            exact_100k_reject = {
+                "approved": False,
+                "summary": "S",
+                "blocking": [{"location": "a.py:1", "issue": "Y" + ("y" * pad_18a), "suggested_fix": "F"}],
+                "non_blocking": [],
+            }
+            exact_prompts_18a: list[str] = []
+
+            def hit_limit_18a(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code" and resume_id is None:
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-18a")
+                if role == "review":
+                    return adapters.RunResult(
+                        agent.label(), [], 0, 0.1, "", structured=exact_100k_reject, session_id="rev-18a"
+                    )
+                exact_prompts_18a.append(prompt)
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="TASK_18A",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("agy"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("agy"),
+                    cwd=repo,
+                    project_file=proj_file,
+                    runner=hit_limit_18a,
+                )
+            self.assertEqual(len(exact_prompts_18a[0].encode("utf-8")), adapters.MAX_AGY_PROMPT_BYTES)
+            ledger_18a = next((repo / ".review-loop" / "runs").glob("*.json"))
+            proj_file.write_text("EDITED_18_RULE " + ("x" * 90_000), encoding="utf-8")
+            # Real agy command builder (dry_run=True) must NOT exceed 100,000 bytes
+            self.assertEqual(review_loop.run_resume(ledger_path=ledger_18a, dry_run=True), 0)
+
+            # 18b: --fresh-fixer with 90KB project.md + 12KB findings stays under 100KB and keeps task & decisions
+            for old_l in (repo / ".review-loop" / "runs").glob("*.json"):
+                old_l.unlink()
+            med_reject_18b = {
+                "approved": False,
+                "summary": "Medium",
+                "blocking": [{"location": "a.py:1", "issue": "M " + ("y" * 12_000), "suggested_fix": "Fix"}],
+                "non_blocking": [],
+            }
+
+            def hit_limit_18b(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code" and resume_id is None:
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-18b")
+                if role == "review":
+                    return adapters.RunResult(
+                        agent.label(), [], 0, 0.1, "", structured=med_reject_18b, session_id="rev-18b"
+                    )
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="TASK_18B",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("agy"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("agy"),
+                    cwd=repo,
+                    project_file=proj_file,
+                    initial_decisions=["DECISION_18B"],
+                    runner=hit_limit_18b,
+                )
+            ledger_18b = next((repo / ".review-loop" / "runs").glob("*.json"))
+            self.assertEqual(
+                review_loop.run_resume(ledger_path=ledger_18b, fresh_fixer_override=True, dry_run=True),
+                0,
+            )
+            prompts_18b: list[str] = []
+
+            def capture_18b(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    self.assertIsNone(resume_id)
+                    self.assertLessEqual(len(prompt.encode("utf-8")), adapters.MAX_AGY_PROMPT_BYTES)
+                    prompts_18b.append(prompt)
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-18b-2")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-18b")
+
+            self.assertEqual(
+                review_loop.run_resume(ledger_path=ledger_18b, fresh_fixer_override=True, runner=capture_18b),
+                0,
+            )
+            self.assertIn(str(proj_file.resolve()), prompts_18b[0])
+            self.assertIn("TASK_18B", prompts_18b[0])
+            self.assertIn("DECISION_18B", prompts_18b[0])
+
+        # Case 19: attached --session hitting quota on first fixer call with edited 90KB project.md
+        # replaces ONLY inline project block with path reference and preserves task + approved decision.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+            proj_file = repo / "project.md"
+            proj_file.write_text("OLD_19 " + ("x" * 90_000), encoding="utf-8")
+            med_reject_19 = {
+                "approved": False,
+                "summary": "Medium",
+                "blocking": [{"location": "a.py:1", "issue": "M " + ("y" * 12_000), "suggested_fix": "Fix"}],
+                "non_blocking": [],
+            }
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="ATTACHED_TASK_19",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("agy"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("agy"),
+                    cwd=repo,
+                    project_file=proj_file,
+                    skip_author=True,
+                    initial_author_session="agy-att-19",
+                    strict_session_id="agy-att-19",
+                    initial_decisions=["ATTACHED_DECISION_19"],
+                    runner=lambda agent, role, *a, **kw: (
+                        adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=med_reject_19, session_id="rev-19")
+                        if role == "review"
+                        else (_ for _ in ()).throw(adapters.UsageLimitError(agent.label(), role, "quota exceeded"))
+                    ),
+                )
+            ledger_19 = next((repo / ".review-loop" / "runs").glob("*.json"))
+            proj_file.write_text("NEW_19 " + ("x" * 90_000), encoding="utf-8")
+            self.assertEqual(review_loop.run_resume(ledger_path=ledger_19, dry_run=True), 0)
+
+            prompts_19: list[str] = []
+
+            def capture_19(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    self.assertEqual(resume_id, "agy-att-19")
+                    self.assertLessEqual(len(prompt.encode("utf-8")), adapters.MAX_AGY_PROMPT_BYTES)
+                    prompts_19.append(prompt)
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-att-19")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-19")
+
+            self.assertEqual(review_loop.run_resume(ledger_path=ledger_19, runner=capture_19), 0)
+            self.assertIn(str(proj_file.resolve()), prompts_19[0])
+            self.assertIn("ATTACHED_TASK_19", prompts_19[0])
+            self.assertIn("ATTACHED_DECISION_19", prompts_19[0])
+
+        # Case 20: continuation size check accounts for agy's private-reply instruction (~150B)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+            proj_file = repo / "project.md"
+            proj_file.write_text("OLD_20\n", encoding="utf-8")
+            calls_20 = 0
+
+            def run1_20(agent, role, *a, **kw):
+                nonlocal calls_20
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-20")
+                calls_20 += 1
+                if calls_20 == 1:
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured={"status": "needs_human", "summary": "Ask", "questions": ["Proceed?"]},
+                        session_id="agy-20",
+                    )
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            ans_20 = iter(["yes", ""])
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Task 20",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("agy"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("agy"),
+                    cwd=repo,
+                    project_file=proj_file,
+                    skip_author=True,
+                    runner=run1_20,
+                    input_fn=lambda _: next(ans_20),
+                )
+            ledger_20 = next((repo / ".review-loop" / "runs").glob("*.json"))
+
+            # Edit project.md so inline continuation + HANDOFF_INSTRUCTION sits at 99,990B
+            # (which would exceed 100,000B once adapters.run_agent appends the private-reply instruction).
+            base_block, _ = review_loop._load_project_context(repo, (), None, proj_file)
+            base_cont = (
+                f"Updated project context (supersedes earlier project context):\n{base_block.strip()}"
+                f"\n\nContinue and complete the task.\n\n{review_loop.HANDOFF_INSTRUCTION}"
+            )
+            pad_20 = (adapters.MAX_AGY_PROMPT_BYTES - 10) - len(base_cont.encode("utf-8"))
+            self.assertGreater(pad_20, 0)
+            proj_file.write_text("OLD_20" + ("z" * pad_20) + "\n", encoding="utf-8")
+
+            # dry_run=True runs real adapters.run_agent with private_input="[dry-run reply]" -> must pass
+            self.assertEqual(review_loop.run_resume(ledger_path=ledger_20, dry_run=True), 0)
+
+        # Case 21: exact 100,000-byte agy retry + edited project file with a LONG path spills findings
+        # to a referenced temp file instead of silently dropping the updated project instructions.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            long_dir = repo / ("nested_" + ("d" * 60)) / ("sub_" + ("e" * 60)) / ("leaf_" + ("f" * 60))
+            long_dir.mkdir(parents=True)
+            long_proj_file = long_dir / "project_instructions.md"
+            long_proj_file.write_text("OLD_21_RULE\n", encoding="utf-8")
+
+            probe_21: list[str] = []
+
+            def run_probe_21(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code" and resume_id is None:
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-21")
+                if role == "review":
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured={
+                            "approved": False,
+                            "summary": "S",
+                            "blocking": [{"location": "a.py:1", "issue": "FINDING_21", "suggested_fix": "Fix"}],
+                            "non_blocking": [],
+                        },
+                        session_id="rev-21",
+                    )
+                probe_21.append(prompt)
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Task 21",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("agy"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("agy"),
+                    cwd=repo,
+                    project_file=long_proj_file,
+                    runner=run_probe_21,
+                )
+            pad_21 = adapters.MAX_AGY_PROMPT_BYTES - len(probe_21[0].encode("utf-8"))
+            self.assertGreater(pad_21, 0)
+            for old_l in (repo / ".review-loop" / "runs").glob("*.json"):
+                old_l.unlink()
+
+            exact_reject_21 = {
+                "approved": False,
+                "summary": "S",
+                "blocking": [
+                    {"location": "a.py:1", "issue": "FINDING_21" + ("y" * pad_21), "suggested_fix": "Fix"}
+                ],
+                "non_blocking": [],
+            }
+
+            def hit_limit_21(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code" and resume_id is None:
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-21")
+                if role == "review":
+                    return adapters.RunResult(
+                        agent.label(), [], 0, 0.1, "", structured=exact_reject_21, session_id="rev-21"
+                    )
+                self.assertEqual(len(prompt.encode("utf-8")), adapters.MAX_AGY_PROMPT_BYTES)
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Task 21",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("agy"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("agy"),
+                    cwd=repo,
+                    project_file=long_proj_file,
+                    runner=hit_limit_21,
+                )
+            ledger_21 = next((repo / ".review-loop" / "runs").glob("*.json"))
+            long_proj_file.write_text("UPDATED_21_RULE\n", encoding="utf-8")
+
+            # dry_run=True exercises real agy 100KB guard
+            self.assertEqual(review_loop.run_resume(ledger_path=ledger_21, dry_run=True), 0)
+
+            prompts_21: list[str] = []
+            spilled_dirs_21: list[Path] = []
+            spilled_text_21: list[str] = []
+
+            def capture_21(agent, role, prompt, run_cwd, *, resume_id=None, extra_dirs=(), **kw):
+                if role == "code":
+                    self.assertEqual(resume_id, "agy-21")
+                    self.assertLessEqual(len(prompt.encode("utf-8")), adapters.MAX_AGY_PROMPT_BYTES)
+                    prompts_21.append(prompt)
+                    for d in extra_dirs:
+                        f = Path(d) / "findings.md"
+                        if f.is_file():
+                            spilled_dirs_21.append(Path(d))
+                            spilled_text_21.append(f.read_text(encoding="utf-8"))
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-21")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-21")
+
+            self.assertEqual(review_loop.run_resume(ledger_path=ledger_21, runner=capture_21), 0)
+            self.assertIn(str(long_proj_file.resolve()), prompts_21[0])
+            self.assertEqual(len(spilled_text_21), 1)
+            self.assertIn("FINDING_21", spilled_text_21[0])
+            # Temporary spill directory is cleaned up after the fixer call finishes
+            self.assertFalse(spilled_dirs_21[0].exists())
+
+        # Case 22: switching to --fixer agy while a human reply is pending fits the fresh-session prompt
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+            proj_file = repo / "project.md"
+            proj_file.write_text("PROJ_22 " + ("x" * 90_000), encoding="utf-8")
+            med_reject_22 = {
+                "approved": False,
+                "summary": "Medium",
+                "blocking": [{"location": "a.py:1", "issue": "ISSUE_22 " + ("y" * 12_000), "suggested_fix": "Fix"}],
+                "non_blocking": [],
+            }
+            calls_22 = 0
+
+            def claude_reply_quota_22(agent, role, prompt, run_cwd, **kw):
+                nonlocal calls_22
+                if role == "review":
+                    return adapters.RunResult(
+                        agent.label(), [], 0, 0.1, "", structured=med_reject_22, session_id="rev-22"
+                    )
+                calls_22 += 1
+                if calls_22 == 1:
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured={"status": "needs_human", "summary": "Confirm", "questions": ["Proceed?"]},
+                        session_id="claude-22",
+                    )
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            ans_22_1 = iter(["yes", ""])
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="TASK_22",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    project_file=proj_file,
+                    skip_author=True,
+                    initial_decisions=["DECISION_22"],
+                    runner=claude_reply_quota_22,
+                    input_fn=lambda _: next(ans_22_1),
+                )
+            ledger_22 = next((repo / ".review-loop" / "runs").glob("*.json"))
+
+            # Switching to --fixer agy on dry-run must pass real agy 100KB guard (including private-reply overhead)
+            self.assertEqual(
+                review_loop.run_resume(ledger_path=ledger_22, fixer_override="agy", dry_run=True),
+                0,
+            )
+
+            prompts_22: list[str] = []
+            ans_22_2 = iter(["yes", "", "n"])
+
+            def capture_22(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code":
+                    self.assertIsNone(resume_id)
+                    self.assertLessEqual(
+                        len(prompt.encode("utf-8")) + review_loop._agy_private_reply_overhead_bytes(),
+                        adapters.MAX_AGY_PROMPT_BYTES,
+                    )
+                    prompts_22.append(prompt)
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-22")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-22")
+
+            self.assertEqual(
+                review_loop.run_resume(
+                    ledger_path=ledger_22,
+                    fixer_override="agy",
+                    runner=capture_22,
+                    input_fn=lambda _: next(ans_22_2),
+                ),
+                0,
+            )
+            self.assertIn(str(proj_file.resolve()), prompts_22[0])
+            self.assertIn("TASK_22", prompts_22[0])
+            self.assertIn("DECISION_22", prompts_22[0])
+            self.assertIn("ISSUE_22", prompts_22[0])
+
+        # Case 23: spilled findings.md recreated with new path after a human-input pause on the same session
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            long_dir = repo / ("nested_" + ("a" * 60)) / ("sub_" + ("b" * 60)) / ("leaf_" + ("c" * 60))
+            long_dir.mkdir(parents=True)
+            long_proj_file = long_dir / "project_instructions.md"
+            long_proj_file.write_text("OLD_23_RULE\n", encoding="utf-8")
+
+            probe_23: list[str] = []
+
+            def run_probe_23(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                if role == "code" and resume_id is None:
+                    (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-23")
+                if role == "review":
+                    return adapters.RunResult(
+                        agent.label(),
+                        [],
+                        0,
+                        0.1,
+                        "",
+                        structured={
+                            "approved": False,
+                            "summary": "S",
+                            "blocking": [{"location": "a.py:1", "issue": "FINDING_23", "suggested_fix": "Fix"}],
+                            "non_blocking": [],
+                        },
+                        session_id="rev-23",
+                    )
+                probe_23.append(prompt)
+                raise adapters.UsageLimitError(agent.label(), role, "quota exceeded")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Task 23",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("agy"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("agy"),
+                    cwd=repo,
+                    project_file=long_proj_file,
+                    runner=run_probe_23,
+                )
+            pad_23 = adapters.MAX_AGY_PROMPT_BYTES - len(probe_23[0].encode("utf-8"))
+            for old_l in (repo / ".review-loop" / "runs").glob("*.json"):
+                old_l.unlink()
+
+            exact_reject_23 = {
+                "approved": False,
+                "summary": "S",
+                "blocking": [
+                    {"location": "a.py:1", "issue": "FINDING_23" + ("y" * pad_23), "suggested_fix": "Fix"}
+                ],
+                "non_blocking": [],
+            }
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Task 23",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("agy"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("agy"),
+                    cwd=repo,
+                    project_file=long_proj_file,
+                    runner=lambda agent, role, *a, resume_id=None, **kw: (
+                        adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-23")
+                        if role == "code" and resume_id is None
+                        else (
+                            adapters.RunResult(
+                                agent.label(), [], 0, 0.1, "", structured=exact_reject_23, session_id="rev-23"
+                            )
+                            if role == "review"
+                            else (_ for _ in ()).throw(adapters.UsageLimitError(agent.label(), role, "quota exceeded"))
+                        )
+                    ),
+                )
+            ledger_23_1 = next((repo / ".review-loop" / "runs").glob("*.json"))
+            long_proj_file.write_text("UPDATED_23_RULE\n", encoding="utf-8")
+
+            # Run 2: spills findings.md, fixer asks a question, user pauses ('q') -> first spill file deleted
+            first_spill_files: list[Path] = []
+
+            def ask_then_pause_23(agent, role, prompt, run_cwd, *, extra_dirs=(), **kw):
+                for d in extra_dirs:
+                    f = Path(d) / "findings.md"
+                    if f.is_file():
+                        first_spill_files.append(f)
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured={"status": "needs_human", "summary": "Ask", "questions": ["Proceed?"]},
+                    session_id="agy-23",
+                )
+
+            with self.assertRaises(review_loop.HumanInputRequired):
+                review_loop.run_resume(ledger_path=ledger_23_1, runner=ask_then_pause_23, input_fn=lambda _: "q")
+            self.assertEqual(len(first_spill_files), 1)
+            self.assertFalse(first_spill_files[0].exists())
+            ledger_23_2 = next(p for p in (repo / ".review-loop" / "runs").glob("*.json") if p != ledger_23_1)
+
+            # Run 3: reuses agy-23, delivers reply, AND recreates findings.md with a live new path in prompt
+            prompts_23: list[str] = []
+            recreated_files_23: list[Path] = []
+            recreated_text_23: list[str] = []
+            ans_23_3 = iter(["yes", "", "n"])
+
+            def capture_23(agent, role, prompt, run_cwd, *, resume_id=None, extra_dirs=(), **kw):
+                if role == "code":
+                    self.assertEqual(resume_id, "agy-23")
+                    self.assertLessEqual(
+                        len(prompt.encode("utf-8")) + review_loop._agy_private_reply_overhead_bytes(),
+                        adapters.MAX_AGY_PROMPT_BYTES,
+                    )
+                    prompts_23.append(prompt)
+                    for d in extra_dirs:
+                        f = Path(d) / "findings.md"
+                        if f.is_file():
+                            recreated_files_23.append(f)
+                            recreated_text_23.append(f.read_text(encoding="utf-8"))
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-23")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-23")
+
+            self.assertEqual(
+                review_loop.run_resume(
+                    ledger_path=ledger_23_2, runner=capture_23, input_fn=lambda _: next(ans_23_3)
+                ),
+                0,
+            )
+            self.assertEqual(len(recreated_files_23), 1)
+            self.assertNotEqual(recreated_files_23[0], first_spill_files[0])
+            self.assertIn(str(recreated_files_23[0]), prompts_23[0])
+            self.assertIn("FINDING_23", recreated_text_23[0])
+            self.assertFalse(recreated_files_23[0].exists())
+
+        # Case 24: switching to --fixer agy with a huge inline --project spills both findings.md and
+        # project_context.md; after a human-input pause, resume recreates BOTH files with new paths.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+            huge_inline_proj = "INLINE_PROJ_24 " + ("p" * 99_500)
+            med_reject_24 = {
+                "approved": False,
+                "summary": "Medium",
+                "blocking": [{"location": "a.py:1", "issue": "FINDING_24 " + ("y" * 12_000), "suggested_fix": "Fix"}],
+                "non_blocking": [],
+            }
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Task 24",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    project_text=huge_inline_proj,
+                    skip_author=True,
+                    runner=lambda agent, role, *a, **kw: (
+                        adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=med_reject_24, session_id="rev-24")
+                        if role == "review"
+                        else (_ for _ in ()).throw(adapters.UsageLimitError(agent.label(), role, "quota exceeded"))
+                    ),
+                )
+            ledger_24_1 = next((repo / ".review-loop" / "runs").glob("*.json"))
+
+            # Run 2: switch to --fixer agy -> spills BOTH findings.md and project_context.md, asks question, user pauses
+            first_findings_24: list[Path] = []
+            first_proj_24: list[Path] = []
+
+            def agy_ask_and_pause_24(agent, role, prompt, run_cwd, *, extra_dirs=(), **kw):
+                self.assertLessEqual(len(prompt.encode("utf-8")), adapters.MAX_AGY_PROMPT_BYTES)
+                for d in extra_dirs:
+                    ff = Path(d) / "findings.md"
+                    pf = Path(d) / "project_context.md"
+                    if ff.is_file():
+                        first_findings_24.append(ff)
+                    if pf.is_file():
+                        first_proj_24.append(pf)
+                return adapters.RunResult(
+                    agent.label(),
+                    [],
+                    0,
+                    0.1,
+                    "",
+                    structured={"status": "needs_human", "summary": "Ask", "questions": ["Proceed?"]},
+                    session_id="agy-24",
+                )
+
+            with self.assertRaises(review_loop.HumanInputRequired):
+                review_loop.run_resume(
+                    ledger_path=ledger_24_1,
+                    fixer_override="agy",
+                    runner=agy_ask_and_pause_24,
+                    input_fn=lambda _: "q",
+                )
+            self.assertEqual(len(first_findings_24), 1)
+            self.assertEqual(len(first_proj_24), 1)
+            self.assertFalse(first_findings_24[0].exists())
+            self.assertFalse(first_proj_24[0].exists())
+            ledger_24_2 = next(p for p in (repo / ".review-loop" / "runs").glob("*.json") if p != ledger_24_1)
+
+            # Run 3: reuses agy-24 -> recreates BOTH findings.md and project_context.md with live new paths
+            prompts_24: list[str] = []
+            rec_findings_24: list[tuple[Path, str]] = []
+            rec_proj_24: list[tuple[Path, str]] = []
+            ans_24_3 = iter(["yes", "", "n"])
+
+            def capture_24(agent, role, prompt, run_cwd, *, resume_id=None, extra_dirs=(), **kw):
+                if role == "code":
+                    self.assertEqual(resume_id, "agy-24")
+                    self.assertLessEqual(
+                        len(prompt.encode("utf-8")) + review_loop._agy_private_reply_overhead_bytes(),
+                        adapters.MAX_AGY_PROMPT_BYTES,
+                    )
+                    prompts_24.append(prompt)
+                    for d in extra_dirs:
+                        ff = Path(d) / "findings.md"
+                        pf = Path(d) / "project_context.md"
+                        if ff.is_file():
+                            rec_findings_24.append((ff, ff.read_text(encoding="utf-8")))
+                        if pf.is_file():
+                            rec_proj_24.append((pf, pf.read_text(encoding="utf-8")))
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="agy-24")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-24")
+
+            self.assertEqual(
+                review_loop.run_resume(
+                    ledger_path=ledger_24_2, runner=capture_24, input_fn=lambda _: next(ans_24_3)
+                ),
+                0,
+            )
+            self.assertEqual(len(rec_findings_24), 1)
+            self.assertEqual(len(rec_proj_24), 1)
+            self.assertIn(str(rec_findings_24[0][0]), prompts_24[0])
+            self.assertIn(str(rec_proj_24[0][0]), prompts_24[0])
+            self.assertIn("FINDING_24", rec_findings_24[0][1])
+            self.assertIn("INLINE_PROJ_24", rec_proj_24[0][1])
+            self.assertFalse(rec_findings_24[0][0].exists())
+            self.assertFalse(rec_proj_24[0][0].exists())
 
     def test_effort_change_preserves_session_continuity_and_at_model_ids(self) -> None:
         # 1. --session accepts author and fixer differing only in effort, rejects different models
@@ -6199,7 +8080,8 @@ class ReviewLoopTests(unittest.TestCase):
                 ),
                 1,
             )
-            self.assertEqual(temp_fix_ids, [None])
+            # Starts directly at fix-resume (fresh agy session), then reuses agy-temp-1 on fix-1
+            self.assertEqual(temp_fix_ids, [None, "agy-temp-1"])
             sw_ledger2 = next(iter(set((switch_repo / ".review-loop" / "runs").glob("*.json")) - before_sw2))
 
             # Hop 3: switch --fixer back to claude -> must recover auth-valid-1

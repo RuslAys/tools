@@ -22,7 +22,14 @@ _USAGE_LIMIT_PATTERNS = (
     re.compile(r"(?i)\b(?:usage|rate|quota|spending|credit|token|request)\s+limit\b"),
     re.compile(r"(?i)\b(?:quota\s+exceeded|exceeded\s+(?:your\s+)?(?:current\s+)?quota|insufficient[_\s]quota)\b"),
     re.compile(r"(?i)\b(?:too\s+many\s+requests|resource[_\s]exhausted|out\s+of\s+(?:credits|quota)|credit\s+balance|budget\s+exceeded)\b"),
-    re.compile(r"(?i)\b(?:hit\s+your\s+limit|limit\s+reached|usage\s+cap)\b"),
+    re.compile(
+        r"(?i)\b(?:"
+        r"hit\s+your\s+limit"
+        r"|(?:hit|reached)\s+your\s+(?:\d+[-\s]?(?:hour|hr|day|week|month)|hourly|daily|weekly|monthly|plan|message)\s+limit(?!\s+(?:of|waiting)\b)"
+        r"|limit\s+reached"
+        r"|usage\s+cap"
+        r")\b"
+    ),
     re.compile(r"(?i)\b(?:http|status|error|code)\s*[:=]?\s*429\b|\b429\s+too\s+many\s+requests\b"),
 )
 

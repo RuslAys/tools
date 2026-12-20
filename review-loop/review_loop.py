@@ -25,6 +25,7 @@ from typing import Any, Callable, Sequence
 import uuid
 
 from adapters import (
+    MAX_AGY_PROMPT_BYTES,
     AgentChoice,
     Role,
     RunResult,
@@ -33,6 +34,7 @@ from adapters import (
     drain_terminated_process,
     git_toplevel,
     is_session_not_found_error,
+    is_usage_limit_error,
     parse_turn,
     parse_verdict,
     redact_command,
@@ -72,6 +74,285 @@ _SECRET_PATTERNS = (
     ),
     re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{12,}|npm_[A-Za-z0-9]{12,})\b"),
 )
+
+
+_LEGACY_AGENT_EXIT_ERROR_RE = re.compile(
+    r"^[^\s]+ exited \d+ during (?:spec|code|review) step: (.+)$", re.DOTALL
+)
+
+
+def _is_legacy_usage_limit_step_error(error: Any) -> bool:
+    if not isinstance(error, str):
+        return False
+    m = _LEGACY_AGENT_EXIT_ERROR_RE.match(error.strip())
+    return bool(m and is_usage_limit_error(m.group(1)))
+
+
+def _agy_private_reply_overhead_bytes() -> int:
+    # Matches adapters.run_agent's ephemeral reply_file instruction with margin for random tmpdir suffix.
+    sample_reply_file = Path(tempfile.gettempdir()) / "review-loop-0123456789abcdef" / "user_reply.txt"
+    suffix = (
+        f"\n\nRead the user's private reply from `{sample_reply_file}` and apply it "
+        "without echoing private values in your summary or output."
+    )
+    return len(suffix.encode("utf-8"))
+
+
+def _reference_project_block(
+    cwd: Path,
+    extra_dirs: tuple[Path, ...],
+    resolved_project_file: Path,
+    project_text: str | None,
+) -> str:
+    sections = [
+        f"Working directory: `{cwd}`",
+        f"Project instructions file (read before making changes): `{resolved_project_file}`",
+    ]
+    if extra_dirs:
+        dirs_list = ", ".join(f"`{d}`" for d in extra_dirs)
+        sections.append(f"Additional directories: {dirs_list}")
+    if project_text and project_text.strip():
+        sections.append(project_text.strip())
+    return "Project context:\n" + "\n\n".join(sections) + "\n\n"
+
+
+def _spill_agy_file(
+    stack: contextlib.ExitStack,
+    filename: str,
+    content: str,
+    *,
+    dry_run: bool,
+) -> tuple[Path, Path]:
+    tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="review-loop-ctx-")))
+    out_file = tmp_dir / filename
+    if not dry_run:
+        fd = os.open(str(out_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    return out_file, tmp_dir
+
+
+def _fit_agy_full_prompt(
+    *,
+    fixer: AgentChoice,
+    full_prompt: str,
+    project_block: str,
+    cwd: Path,
+    extra_dirs: tuple[Path, ...],
+    resolved_project_file: Path | None,
+    project_text: str | None,
+    stack: contextlib.ExitStack,
+    dry_run: bool,
+    ctx_text: str = "",
+    extra_overhead_bytes: int = 0,
+) -> tuple[str, tuple[Path, ...], frozenset[str]]:
+    if fixer.name != "agy":
+        return full_prompt, (), frozenset()
+    overhead = len(f"\n\n{HANDOFF_INSTRUCTION}".encode("utf-8")) + extra_overhead_bytes
+
+    def _fits(text: str) -> bool:
+        return len(text.encode("utf-8")) + overhead <= MAX_AGY_PROMPT_BYTES
+
+    if _fits(full_prompt):
+        return full_prompt, (), frozenset()
+    fitted = full_prompt
+    spilled_dirs: list[Path] = []
+    spilled_kinds: set[str] = set()
+    if resolved_project_file is not None and fitted.startswith(project_block):
+        ref_block = _reference_project_block(cwd, extra_dirs, resolved_project_file, project_text)
+        fitted = ref_block + fitted[len(project_block) :]
+        if _fits(fitted):
+            return fitted, (), frozenset()
+    if ctx_text and ctx_text in fitted:
+        findings_file, tmp_dir = _spill_agy_file(stack, "findings.md", ctx_text, dry_run=dry_run)
+        spilled_dirs.append(tmp_dir)
+        spilled_kinds.add("findings")
+        fitted = fitted.replace(ctx_text, f"Read the full findings from `{findings_file}`.", 1)
+        if _fits(fitted):
+            return fitted, tuple(spilled_dirs), frozenset(spilled_kinds)
+    if resolved_project_file is None and fitted.startswith(project_block) and len(project_block) > 512:
+        proj_file, tmp_dir = _spill_agy_file(stack, "project_context.md", project_block, dry_run=dry_run)
+        spilled_dirs.append(tmp_dir)
+        spilled_kinds.add("project")
+        ref_block = _reference_project_block(cwd, extra_dirs, proj_file, None)
+        fitted = ref_block + fitted[len(project_block) :]
+    return fitted, tuple(spilled_dirs), frozenset(spilled_kinds)
+
+
+def _compact_project_refresh_note(
+    resolved_project_file: Path,
+    extra_dirs: tuple[Path, ...],
+    project_text: str | None,
+) -> str:
+    parts = [f"Updated project context: re-read `{resolved_project_file}` before continuing."]
+    if extra_dirs:
+        dirs_list = ", ".join(f"`{d}`" for d in extra_dirs)
+        parts.append(f"Additional directories: {dirs_list}")
+    if project_text and project_text.strip():
+        parts.append(project_text.strip())
+    return "\n\n".join(parts)
+
+
+def _select_resumed_fixer_prompt(
+    *,
+    fixer: AgentChoice,
+    session_needs_task_context: bool,
+    project_context_changed: bool,
+    effective_full_prompt: str,
+    compact_prompt: str,
+    ctx_text: str,
+    project_block: str,
+    resolved_project_file: Path | None,
+    extra_dirs: tuple[Path, ...],
+    project_text: str | None,
+    stack: contextlib.ExitStack,
+    dry_run: bool,
+) -> tuple[str, tuple[Path, ...], frozenset[str]]:
+    if session_needs_task_context:
+        return effective_full_prompt, (), frozenset()
+    if not project_context_changed:
+        return compact_prompt, (), frozenset()
+    if fixer.name != "agy":
+        return effective_full_prompt, (), frozenset()
+    handoff_overhead = len(f"\n\n{HANDOFF_INSTRUCTION}".encode("utf-8"))
+
+    def _fits(candidate: str) -> bool:
+        return len(candidate.encode("utf-8")) + handoff_overhead <= MAX_AGY_PROMPT_BYTES
+
+    if _fits(effective_full_prompt):
+        return effective_full_prompt, (), frozenset()
+    if resolved_project_file is not None:
+        note = _compact_project_refresh_note(resolved_project_file, extra_dirs, project_text)
+        for candidate in (
+            f"{note}\n\n{compact_prompt}",
+            f"Re-read `{resolved_project_file}`.\n\n{compact_prompt}",
+            f"Re-read `{resolved_project_file}`.\n{ctx_text}" if ctx_text else "",
+        ):
+            if candidate and _fits(candidate):
+                return candidate, (), frozenset()
+    if ctx_text:
+        findings_file, tmp_dir = _spill_agy_file(stack, "findings.md", ctx_text, dry_run=dry_run)
+        spilled_dirs: list[Path] = [tmp_dir]
+        spilled_kinds: set[str] = {"findings"}
+        if resolved_project_file is not None:
+            note = _compact_project_refresh_note(resolved_project_file, extra_dirs, project_text)
+            candidate = f"{note}\n\nRead the full findings from `{findings_file}` and address every issue."
+            if _fits(candidate):
+                return candidate, tuple(spilled_dirs), frozenset(spilled_kinds)
+            return (
+                f"Re-read `{resolved_project_file}` and read the full findings from `{findings_file}`.",
+                tuple(spilled_dirs),
+                frozenset(spilled_kinds),
+            )
+        inline_proj = f"Updated project context (supersedes earlier project context):\n{project_block.strip()}"
+        candidate = f"{inline_proj}\n\nRead the full findings from `{findings_file}` and address every issue."
+        if _fits(candidate):
+            return candidate, tuple(spilled_dirs), frozenset(spilled_kinds)
+        proj_file, proj_dir = _spill_agy_file(stack, "project_context.md", project_block, dry_run=dry_run)
+        spilled_dirs.append(proj_dir)
+        spilled_kinds.add("project")
+        return (
+            f"Re-read updated project context from `{proj_file}` and findings from `{findings_file}`.",
+            tuple(spilled_dirs),
+            frozenset(spilled_kinds),
+        )
+    return compact_prompt, (), frozenset()
+
+
+def _build_pending_fixer_continuation(
+    *,
+    fixer: AgentChoice,
+    has_existing_session: bool,
+    project_context_changed: bool,
+    project_block: str,
+    resolved_project_file: Path | None,
+    extra_dirs: tuple[Path, ...],
+    project_text: str | None,
+    stack: contextlib.ExitStack,
+    dry_run: bool,
+    fresh_verify_context: str | None = None,
+    recreate_spilled_findings: str | None = None,
+    recreate_spilled_project: bool = False,
+) -> tuple[str | None, tuple[Path, ...], frozenset[str]]:
+    if not has_existing_session:
+        return None, (), frozenset()
+    reply_overhead = _agy_private_reply_overhead_bytes() if fixer.name == "agy" else 0
+
+    def _fits_agy_continuation(cont: str) -> bool:
+        rendered = f"{cont}\n\nContinue and complete the task.\n\n{HANDOFF_INSTRUCTION}"
+        return len(rendered.encode("utf-8")) + reply_overhead <= MAX_AGY_PROMPT_BYTES
+
+    parts: list[str] = []
+    spilled_dirs: list[Path] = []
+    spilled_kinds: set[str] = set()
+    effective_verify = fresh_verify_context
+    recreated_findings_note: str | None = None
+    if recreate_spilled_findings and not effective_verify:
+        findings_file, tmp_dir = _spill_agy_file(
+            stack, "findings.md", recreate_spilled_findings, dry_run=dry_run
+        )
+        spilled_dirs.append(tmp_dir)
+        spilled_kinds.add("findings")
+        recreated_findings_note = (
+            f"The previous temporary findings file expired; a fresh copy is available at `{findings_file}`."
+        )
+    trailing = "\n\n".join(p for p in (effective_verify, recreated_findings_note) if p) or None
+    if project_context_changed:
+        inline_proj = f"Updated project context (supersedes earlier project context):\n{project_block.strip()}"
+        probe = "\n\n".join(p for p in (inline_proj, trailing) if p)
+        if fixer.name != "agy" or _fits_agy_continuation(probe):
+            parts.append(inline_proj)
+        else:
+            fitted_proj: str | None = None
+            if resolved_project_file is not None:
+                compact_note = _compact_project_refresh_note(resolved_project_file, extra_dirs, project_text)
+                for candidate_note in (compact_note, f"Re-read `{resolved_project_file}`."):
+                    candidate_probe = "\n\n".join(p for p in (candidate_note, trailing) if p)
+                    if _fits_agy_continuation(candidate_probe):
+                        fitted_proj = candidate_note
+                        break
+            if fitted_proj is None and effective_verify:
+                verify_file, tmp_dir = _spill_agy_file(
+                    stack, "verify_output.md", effective_verify, dry_run=dry_run
+                )
+                spilled_dirs.append(tmp_dir)
+                spilled_kinds.add("findings")
+                effective_verify = f"Latest verification failure output is saved at `{verify_file}`."
+                trailing = "\n\n".join(p for p in (effective_verify, recreated_findings_note) if p) or None
+            if fitted_proj is None:
+                if resolved_project_file is not None:
+                    compact_note = _compact_project_refresh_note(resolved_project_file, extra_dirs, project_text)
+                    candidate_probe = "\n\n".join(p for p in (compact_note, trailing) if p)
+                    fitted_proj = (
+                        compact_note
+                        if _fits_agy_continuation(candidate_probe)
+                        else f"Re-read `{resolved_project_file}`."
+                    )
+                elif _fits_agy_continuation("\n\n".join(p for p in (inline_proj, trailing) if p)):
+                    fitted_proj = inline_proj
+                else:
+                    proj_file, proj_dir = _spill_agy_file(
+                        stack, "project_context.md", project_block, dry_run=dry_run
+                    )
+                    spilled_dirs.append(proj_dir)
+                    spilled_kinds.add("project")
+                    fitted_proj = f"Re-read updated project context from `{proj_file}`."
+            if fitted_proj:
+                parts.append(fitted_proj)
+    elif recreate_spilled_project:
+        proj_file, proj_dir = _spill_agy_file(
+            stack, "project_context.md", project_block, dry_run=dry_run
+        )
+        spilled_dirs.append(proj_dir)
+        spilled_kinds.add("project")
+        parts.append(
+            f"The previous temporary project context file expired; a fresh copy is available at `{proj_file}`."
+        )
+    if effective_verify:
+        parts.append(effective_verify)
+    if recreated_findings_note:
+        parts.append(recreated_findings_note)
+    return ("\n\n".join(parts) if parts else None), tuple(spilled_dirs), frozenset(spilled_kinds)
 
 
 class HumanInputRequired(RuntimeError):
@@ -1880,6 +2161,7 @@ def _run_interactive_step(
     prior_private_session: bool = False,
     resume_id: str | None = None,
     pending_turn: dict[str, Any] | None = None,
+    resumed_continuation_context: str | None = None,
     timeout_s: int = 600,
     dry_run: bool = False,
     runner: Callable[..., RunResult] = run_agent,
@@ -1890,11 +2172,12 @@ def _run_interactive_step(
     current_prompt = f"{prompt}\n\n{HANDOFF_INSTRUCTION}"
     current_resume = resume_id
     current_private_input: str | None = None
+    continuation_ctx = resumed_continuation_context
     history: list[tuple[list[str], str]] = []
     start_turn_idx = 0
 
     def _collect_human_turn(turn: dict[str, Any], human_idx: int) -> None:
-        nonlocal current_prompt, current_private_input
+        nonlocal current_prompt, current_private_input, continuation_ctx
         reply, approved_summary = _prompt_human(agent.label(), turn, input_fn)
         if reply is None:
             sid_hint = f" (resume manually with session_id={current_resume})" if current_resume else ""
@@ -1924,7 +2207,14 @@ def _run_interactive_step(
         asked = turn["questions"] or ([turn["summary"]] if turn["summary"] else [])
         history.append((asked, reply))
         if current_resume:
-            current_prompt = f"Continue and complete the task.\n\n{HANDOFF_INSTRUCTION}"
+            if continuation_ctx:
+                current_prompt = (
+                    f"{continuation_ctx}\n\n"
+                    f"Continue and complete the task.\n\n{HANDOFF_INSTRUCTION}"
+                )
+                continuation_ctx = None
+            else:
+                current_prompt = f"Continue and complete the task.\n\n{HANDOFF_INSTRUCTION}"
             current_private_input = reply
         else:
             qa_lines = []
@@ -1942,9 +2232,13 @@ def _run_interactive_step(
                 f"session={current_resume or 'new'}): {qs}"
             )
             current_prompt = (
-                f"Continue and complete the task.\n\n{HANDOFF_INSTRUCTION}"
-                if current_resume
-                else f"{prompt}\n\nContinue and complete the task.\n\n{HANDOFF_INSTRUCTION}"
+                f"{continuation_ctx}\n\nContinue and complete the task.\n\n{HANDOFF_INSTRUCTION}"
+                if current_resume and continuation_ctx
+                else (
+                    f"Continue and complete the task.\n\n{HANDOFF_INSTRUCTION}"
+                    if current_resume
+                    else f"{prompt}\n\nContinue and complete the task.\n\n{HANDOFF_INSTRUCTION}"
+                )
             )
             current_private_input = "[dry-run reply]"
             start_turn_idx = 1
@@ -2238,6 +2532,11 @@ def run_spec(
     initial_pending_fixer_turn: dict[str, Any] | None = None,
     initial_pending_fixer_session: str | None = None,
     initial_pending_fixer_context: str | None = None,
+    initial_resume_fixer: bool = False,
+    initial_fixer_needs_task_context: bool | None = None,
+    initial_project_context_changed: bool = False,
+    initial_fixer_spilled_findings: bool = False,
+    initial_fixer_spilled_project: bool = False,
     initial_decisions: list[str] | None = None,
     initial_has_private_replies: bool = False,
     resumed_ledger: Path | None = None,
@@ -2270,6 +2569,11 @@ def run_spec(
 
     effective_strict_session_id = strict_session_id or (
         effective_initial_fixer_session if strict_initial_session else None
+    )
+
+    # An attached external session or resumed run has not seen current task/project context yet.
+    needs_task_context = (
+        skip_author if initial_fixer_needs_task_context is None else initial_fixer_needs_task_context
     )
 
     spec_chain_nodes: list[tuple[str | None, str]] = []
@@ -2312,6 +2616,10 @@ def run_spec(
             "approved_decisions": list(user_decisions),
             "has_private_replies": initial_has_private_replies,
             "pending_fixer_context": initial_pending_fixer_context,
+            "fixer_needs_task_context": needs_task_context,
+            "fixer_project_context_stale": initial_project_context_changed,
+            "fixer_spilled_findings": initial_fixer_spilled_findings,
+            "fixer_spilled_project": initial_fixer_spilled_project,
             "resumed_from": (
                 {"run_id": resumed_ledger_run_id, "digest": resumed_ledger_lineage_digest}
                 if completion_ledger is not None and resumed_ledger_lineage_digest is not None
@@ -2332,10 +2640,9 @@ def run_spec(
     active_ancestors: list[tuple[Path, str | None, str, str]] = list(verified_ancestors)
     target_completion = completion_ledger if completion_ledger is not None else resumed_ledger
 
-    current_step = "fix-resume" if initial_pending_fixer_turn is not None else ("review-1" if skip_author else "author")
-    current_agent = fixer if initial_pending_fixer_turn is not None else (reviewer if skip_author else author)
-    # An attached external session or resumed run has not seen current task/project context yet.
-    needs_task_context = skip_author
+    resuming_fixer = initial_pending_fixer_turn is not None or initial_resume_fixer
+    current_step = "fix-resume" if resuming_fixer else ("review-1" if skip_author else "author")
+    current_agent = fixer if resuming_fixer else (reviewer if skip_author else author)
     fixer_session: str | None = effective_initial_fixer_session
     reviewer_session: str | None = None if fresh_reviewer else initial_reviewer_session
     # Refresh project context on the first review of any resumed run reusing a reviewer session.
@@ -2363,29 +2670,150 @@ def run_spec(
                     f"{fixer_ctx_block}\n"
                     "Update the spec file cleanly without adding unrelated scope."
                 )
-                _, fix_session = _run_interactive_step(
-                    step_name="fix-resume",
-                    agent=fixer,
-                    role="spec",
-                    prompt=resume_fix_prompt,
-                    cwd=cwd,
-                    extra_dirs=extra_dirs,
-                    ledger=ledger,
-                    decisions=user_decisions,
-                    private_replies=private_replies,
-                    prior_private_session=initial_has_private_replies,
-                    resume_id=initial_pending_fixer_session,
-                    pending_turn=initial_pending_fixer_turn,
-                    timeout_s=timeout_s,
-                    dry_run=dry_run,
-                    runner=active_runner,
-                    input_fn=input_fn,
-                )
+                with contextlib.ExitStack() as agy_ctx_stack:
+                    fit_dirs: tuple[Path, ...] = ()
+                    fit_kinds: frozenset[str] = frozenset()
+                    if not initial_pending_fixer_session:
+                        pending_reply_overhead = (
+                            len("\n\nContinue and complete the task.".encode("utf-8"))
+                            + _agy_private_reply_overhead_bytes()
+                        )
+                        resume_fix_prompt, fit_dirs, fit_kinds = _fit_agy_full_prompt(
+                            fixer=fixer,
+                            full_prompt=resume_fix_prompt,
+                            project_block=project_block,
+                            cwd=cwd,
+                            extra_dirs=extra_dirs,
+                            resolved_project_file=resolved_project_file,
+                            project_text=project_text,
+                            stack=agy_ctx_stack,
+                            dry_run=dry_run,
+                            ctx_text=initial_pending_fixer_context or "",
+                            extra_overhead_bytes=pending_reply_overhead,
+                        )
+                    spec_continuation, cont_dirs, cont_kinds = _build_pending_fixer_continuation(
+                        fixer=fixer,
+                        has_existing_session=bool(initial_pending_fixer_session),
+                        project_context_changed=initial_project_context_changed,
+                        project_block=project_block,
+                        resolved_project_file=resolved_project_file,
+                        extra_dirs=extra_dirs,
+                        project_text=project_text,
+                        stack=agy_ctx_stack,
+                        dry_run=dry_run,
+                        recreate_spilled_findings=(
+                            initial_pending_fixer_context if initial_fixer_spilled_findings else None
+                        ),
+                        recreate_spilled_project=initial_fixer_spilled_project,
+                    )
+                    all_spill_kinds = fit_kinds | cont_kinds
+                    if "findings" in all_spill_kinds:
+                        ledger.data["meta"]["fixer_spilled_findings"] = True
+                    if "project" in all_spill_kinds:
+                        ledger.data["meta"]["fixer_spilled_project"] = True
+                    _, fix_session = _run_interactive_step(
+                        step_name="fix-resume",
+                        agent=fixer,
+                        role="spec",
+                        prompt=resume_fix_prompt,
+                        cwd=cwd,
+                        extra_dirs=(*extra_dirs, *fit_dirs, *cont_dirs),
+                        ledger=ledger,
+                        decisions=user_decisions,
+                        private_replies=private_replies,
+                        prior_private_session=initial_has_private_replies,
+                        resume_id=initial_pending_fixer_session,
+                        pending_turn=initial_pending_fixer_turn,
+                        resumed_continuation_context=spec_continuation,
+                        timeout_s=timeout_s,
+                        dry_run=dry_run,
+                        runner=active_runner,
+                        input_fn=input_fn,
+                    )
                 ledger.data["meta"]["pending_fixer_context"] = None
+                ledger.data["meta"]["fixer_project_context_stale"] = False
+                ledger.data["meta"]["fixer_spilled_findings"] = False
+                ledger.data["meta"]["fixer_spilled_project"] = False
                 if not initial_pending_fixer_session:
                     needs_task_context = False
+                    ledger.data["meta"]["fixer_needs_task_context"] = False
                 if not fresh_fixer and fix_session:
                     fixer_session = fix_session
+            elif initial_resume_fixer:
+                _log(f"[fixer:{fixer.label()}] Resuming spec revision after usage limit")
+                decisions_block = _format_decisions_block(user_decisions)
+                ctx_text = initial_pending_fixer_context or ""
+                full_resume_fix_prompt = (
+                    f"{project_block}"
+                    f"Address every blocking review issue in `{resolved_out}`.\n"
+                    f"\nOriginal request:\n{prompt}\n\n{decisions_block}"
+                    f"\n{ctx_text}\n\n"
+                    "Update the spec file cleanly without adding unrelated scope."
+                )
+                compact_resume_fix_prompt = (
+                    f"Address every blocking review issue in `{resolved_out}`.\n"
+                    f"\n{ctx_text}\n\n"
+                    "Update the spec file cleanly without adding unrelated scope."
+                )
+                with contextlib.ExitStack() as agy_ctx_stack:
+                    effective_full_spec_prompt, full_spill_dirs, full_kinds = _fit_agy_full_prompt(
+                        fixer=fixer,
+                        full_prompt=full_resume_fix_prompt,
+                        project_block=project_block,
+                        cwd=cwd,
+                        extra_dirs=extra_dirs,
+                        resolved_project_file=resolved_project_file,
+                        project_text=project_text,
+                        stack=agy_ctx_stack,
+                        dry_run=dry_run,
+                        ctx_text=ctx_text,
+                    )
+                    resumed_spec_fix_prompt, res_spill_dirs, res_kinds = _select_resumed_fixer_prompt(
+                        fixer=fixer,
+                        session_needs_task_context=needs_task_context,
+                        project_context_changed=initial_project_context_changed,
+                        effective_full_prompt=effective_full_spec_prompt,
+                        compact_prompt=compact_resume_fix_prompt,
+                        ctx_text=ctx_text,
+                        project_block=project_block,
+                        resolved_project_file=resolved_project_file,
+                        extra_dirs=extra_dirs,
+                        project_text=project_text,
+                        stack=agy_ctx_stack,
+                        dry_run=dry_run,
+                    )
+                    all_spill_kinds = full_kinds | res_kinds
+                    if "findings" in all_spill_kinds:
+                        ledger.data["meta"]["fixer_spilled_findings"] = True
+                    if "project" in all_spill_kinds:
+                        ledger.data["meta"]["fixer_spilled_project"] = True
+                    _, fixer_session = _run_fixer_step(
+                        step_name="fix-resume",
+                        fixer=fixer,
+                        role="spec",
+                        full_prompt=effective_full_spec_prompt,
+                        resumed_prompt=resumed_spec_fix_prompt,
+                        cwd=cwd,
+                        extra_dirs=(*extra_dirs, *full_spill_dirs, *res_spill_dirs),
+                        fixer_session=fixer_session,
+                        fresh_fixer=fresh_fixer,
+                        allow_session_fallback=fixer_session != effective_strict_session_id,
+                        ledger=ledger,
+                        decisions=user_decisions,
+                        private_replies=private_replies,
+                        prior_private_session=initial_has_private_replies,
+                        timeout_s=timeout_s,
+                        dry_run=dry_run,
+                        runner=active_runner,
+                        input_fn=input_fn,
+                    )
+                ledger.data["meta"]["pending_fixer_context"] = None
+                ledger.data["meta"]["fixer_project_context_stale"] = False
+                ledger.data["meta"]["fixer_spilled_findings"] = False
+                ledger.data["meta"]["fixer_spilled_project"] = False
+                if fixer_session:
+                    needs_task_context = False
+                    ledger.data["meta"]["fixer_needs_task_context"] = False
         else:
             author_prompt = (
                 f"{project_block}"
@@ -2559,6 +2987,7 @@ def run_spec(
             )
             if fixer_session:
                 needs_task_context = False
+                ledger.data["meta"]["fixer_needs_task_context"] = False
     except UsageLimitError as exc:
         suppress_err = initial_has_private_replies and not current_step.startswith("review-")
         safe_exc = _scrub_exception(exc, private_replies, suppress_free_text=suppress_err)
@@ -2633,6 +3062,13 @@ def run_code(
     initial_pending_fixer_turn: dict[str, Any] | None = None,
     initial_pending_fixer_session: str | None = None,
     initial_pending_fixer_context: str | None = None,
+    initial_pending_fixer_verify: dict[str, str] | None = None,
+    initial_verify_before_pending_fixer: bool = False,
+    initial_resume_fixer: bool = False,
+    initial_fixer_needs_task_context: bool | None = None,
+    initial_project_context_changed: bool = False,
+    initial_fixer_spilled_findings: bool = False,
+    initial_fixer_spilled_project: bool = False,
     initial_repo_baselines: dict[Path, str | None] | None = None,
     initial_decisions: list[str] | None = None,
     initial_has_private_replies: bool = False,
@@ -2721,6 +3157,11 @@ def run_code(
         effective_initial_fixer_session if strict_initial_session else None
     )
 
+    # An attached external session or resumed run has not seen current task/project context yet.
+    needs_task_context = (
+        skip_author if initial_fixer_needs_task_context is None else initial_fixer_needs_task_context
+    )
+
     code_chain_nodes: list[tuple[str | None, str]] = []
     if completion_ledger is not None and resumed_ledger_lineage_digest is not None:
         code_chain_nodes.append((resumed_ledger_run_id, resumed_ledger_lineage_digest))
@@ -2762,7 +3203,15 @@ def run_code(
             "fixer_session_reset": initial_fixer_session_reset,
             "approved_decisions": list(user_decisions),
             "has_private_replies": initial_has_private_replies,
+            "pending_fixer_turn": dict(initial_pending_fixer_turn) if initial_pending_fixer_turn else None,
+            "pending_fixer_session": initial_pending_fixer_session,
             "pending_fixer_context": initial_pending_fixer_context,
+            "pending_fixer_verify": dict(initial_pending_fixer_verify) if initial_pending_fixer_verify else None,
+            "verify_before_pending_fixer": initial_verify_before_pending_fixer,
+            "fixer_needs_task_context": needs_task_context,
+            "fixer_project_context_stale": initial_project_context_changed,
+            "fixer_spilled_findings": initial_fixer_spilled_findings,
+            "fixer_spilled_project": initial_fixer_spilled_project,
             "resumed_from": (
                 {"run_id": resumed_ledger_run_id, "digest": resumed_ledger_lineage_digest}
                 if completion_ledger is not None and resumed_ledger_lineage_digest is not None
@@ -2783,16 +3232,16 @@ def run_code(
     active_ancestors: list[tuple[Path, str | None, str, str]] = list(verified_ancestors)
     target_completion = completion_ledger if completion_ledger is not None else resumed_ledger
 
-    current_step = "fix-resume" if initial_pending_fixer_turn is not None else ("review-1" if skip_author else "author")
+    resuming_fixer = initial_pending_fixer_turn is not None or initial_resume_fixer
+    current_step = "fix-resume" if resuming_fixer else ("review-1" if skip_author else "author")
     current_agent: AgentChoice | None = (
-        fixer if initial_pending_fixer_turn is not None else (reviewer if skip_author else author)
+        fixer if resuming_fixer else (reviewer if skip_author else author)
     )
-    # An attached external session or resumed run has not seen current task/project context yet.
-    needs_task_context = skip_author
     fixer_session: str | None = effective_initial_fixer_session
     reviewer_session: str | None = None if fresh_reviewer else initial_reviewer_session
     # Refresh project context on the first review of any resumed run reusing a reviewer session.
     reviewer_needs_project_context = bool(reviewer_session)
+    skip_verify_once = False
     try:
         if not dry_run and target_completion is not None:
             active_direct_digest, active_ancestors = ledger.record_resumed_by(
@@ -2803,39 +3252,276 @@ def run_code(
             )
         if skip_author:
             if initial_pending_fixer_turn is not None:
-                _log(f"[fixer:{fixer.label()}] Resuming pending code fixes")
-                fixer_ctx_block = f"\n{initial_pending_fixer_context}\n" if initial_pending_fixer_context else ""
-                resume_fix_prompt = (
-                    f"{project_block}"
-                    "Continue fixing the workspace changes for this task.\n\n"
-                    f"Task:\n{task_desc}\n\n"
-                    f"{_format_decisions_block(user_decisions)}"
-                    f"{fixer_ctx_block}\n"
-                    "Keep changes minimal and re-verify affected behavior."
-                )
-                _, fix_session = _run_interactive_step(
-                    step_name="fix-resume",
-                    agent=fixer,
-                    role="code",
-                    prompt=resume_fix_prompt,
-                    cwd=cwd,
-                    extra_dirs=extra_dirs,
-                    ledger=ledger,
-                    decisions=user_decisions,
-                    private_replies=private_replies,
-                    prior_private_session=initial_has_private_replies,
-                    resume_id=initial_pending_fixer_session,
-                    pending_turn=initial_pending_fixer_turn,
-                    timeout_s=timeout_s,
-                    dry_run=dry_run,
-                    runner=active_runner,
-                    input_fn=input_fn,
-                )
-                ledger.data["meta"]["pending_fixer_context"] = None
-                if not initial_pending_fixer_session:
-                    needs_task_context = False
-                if not fresh_fixer and fix_session:
-                    fixer_session = fix_session
+                run_pending_fixer = True
+                pending_ctx_text = initial_pending_fixer_context
+                fresh_verify_context: str | None = None
+                if (
+                    initial_verify_before_pending_fixer
+                    and initial_pending_fixer_verify is not None
+                    and not dry_run
+                ):
+                    effective_verify_cmd = verify_cmd or initial_pending_fixer_verify["cmd"]
+                    current_step = "verify-resume"
+                    current_agent = None
+                    _log(f"[verify-resume] Running: {effective_verify_cmd}")
+                    ok, verify_output = _run_verify(effective_verify_cmd, cwd, timeout_s)
+                    ledger.record(
+                        {
+                            "step": current_step,
+                            "cmd": effective_verify_cmd,
+                            "passed": ok,
+                            "output": verify_output,
+                        }
+                    )
+                    if ok:
+                        _log("[verify-resume] PASSED; skipping fixer retry")
+                        ledger.data["meta"]["pending_fixer_turn"] = None
+                        ledger.data["meta"]["pending_fixer_session"] = None
+                        ledger.data["meta"]["pending_fixer_context"] = None
+                        ledger.data["meta"]["pending_fixer_verify"] = None
+                        ledger.data["meta"]["verify_before_pending_fixer"] = False
+                        ledger.data["meta"]["fixer_spilled_findings"] = False
+                        ledger.data["meta"]["fixer_spilled_project"] = False
+                        skip_verify_once = True
+                        run_pending_fixer = False
+                    else:
+                        ledger.data["meta"]["pending_fixer_verify"] = {
+                            "cmd": effective_verify_cmd,
+                            "output": verify_output,
+                        }
+                        pending_ctx_text = (
+                            f"Verification command `{effective_verify_cmd}` failed:\n"
+                            f"```\n{verify_output}\n```"
+                        )
+                        ledger.data["meta"]["pending_fixer_context"] = pending_ctx_text
+                        fresh_verify_context = (
+                            f"Latest verification output — command `{effective_verify_cmd}` still failed:\n"
+                            f"```\n{verify_output}\n```"
+                        )
+                if run_pending_fixer:
+                    current_step = "fix-resume"
+                    current_agent = fixer
+                    _log(f"[fixer:{fixer.label()}] Resuming pending code fixes")
+                    fixer_ctx_block = f"\n{pending_ctx_text}\n" if pending_ctx_text else ""
+                    resume_fix_prompt = (
+                        f"{project_block}"
+                        "Continue fixing the workspace changes for this task.\n\n"
+                        f"Task:\n{task_desc}\n\n"
+                        f"{_format_decisions_block(user_decisions)}"
+                        f"{fixer_ctx_block}\n"
+                        "Keep changes minimal and re-verify affected behavior."
+                    )
+                    with contextlib.ExitStack() as agy_ctx_stack:
+                        fit_dirs: tuple[Path, ...] = ()
+                        fit_kinds: frozenset[str] = frozenset()
+                        if not initial_pending_fixer_session:
+                            pending_reply_overhead = (
+                                len("\n\nContinue and complete the task.".encode("utf-8"))
+                                + _agy_private_reply_overhead_bytes()
+                            )
+                            resume_fix_prompt, fit_dirs, fit_kinds = _fit_agy_full_prompt(
+                                fixer=fixer,
+                                full_prompt=resume_fix_prompt,
+                                project_block=project_block,
+                                cwd=cwd,
+                                extra_dirs=extra_dirs,
+                                resolved_project_file=resolved_project_file,
+                                project_text=project_text,
+                                stack=agy_ctx_stack,
+                                dry_run=dry_run,
+                                ctx_text=pending_ctx_text or "",
+                                extra_overhead_bytes=pending_reply_overhead,
+                            )
+                        code_continuation, cont_dirs, cont_kinds = _build_pending_fixer_continuation(
+                            fixer=fixer,
+                            has_existing_session=bool(initial_pending_fixer_session),
+                            project_context_changed=initial_project_context_changed,
+                            project_block=project_block,
+                            resolved_project_file=resolved_project_file,
+                            extra_dirs=extra_dirs,
+                            project_text=project_text,
+                            stack=agy_ctx_stack,
+                            dry_run=dry_run,
+                            fresh_verify_context=fresh_verify_context,
+                            recreate_spilled_findings=(
+                                pending_ctx_text if initial_fixer_spilled_findings else None
+                            ),
+                            recreate_spilled_project=initial_fixer_spilled_project,
+                        )
+                        all_spill_kinds = fit_kinds | cont_kinds
+                        if "findings" in all_spill_kinds:
+                            ledger.data["meta"]["fixer_spilled_findings"] = True
+                        if "project" in all_spill_kinds:
+                            ledger.data["meta"]["fixer_spilled_project"] = True
+                        _, fix_session = _run_interactive_step(
+                            step_name="fix-resume",
+                            agent=fixer,
+                            role="code",
+                            prompt=resume_fix_prompt,
+                            cwd=cwd,
+                            extra_dirs=(*extra_dirs, *fit_dirs, *cont_dirs),
+                            ledger=ledger,
+                            decisions=user_decisions,
+                            private_replies=private_replies,
+                            prior_private_session=initial_has_private_replies,
+                            resume_id=initial_pending_fixer_session,
+                            pending_turn=initial_pending_fixer_turn,
+                            resumed_continuation_context=code_continuation,
+                            timeout_s=timeout_s,
+                            dry_run=dry_run,
+                            runner=active_runner,
+                            input_fn=input_fn,
+                        )
+                    ledger.data["meta"]["pending_fixer_turn"] = None
+                    ledger.data["meta"]["pending_fixer_session"] = None
+                    ledger.data["meta"]["pending_fixer_context"] = None
+                    ledger.data["meta"]["pending_fixer_verify"] = None
+                    ledger.data["meta"]["verify_before_pending_fixer"] = False
+                    ledger.data["meta"]["fixer_project_context_stale"] = False
+                    ledger.data["meta"]["fixer_spilled_findings"] = False
+                    ledger.data["meta"]["fixer_spilled_project"] = False
+                    if not initial_pending_fixer_session:
+                        needs_task_context = False
+                        ledger.data["meta"]["fixer_needs_task_context"] = False
+                    if not fresh_fixer and fix_session:
+                        fixer_session = fix_session
+            elif initial_resume_fixer:
+                decisions_block = _format_decisions_block(user_decisions)
+                run_resumed_fixer = True
+                if initial_pending_fixer_verify is not None:
+                    effective_verify_cmd = verify_cmd or initial_pending_fixer_verify["cmd"]
+                    if not dry_run:
+                        current_step = "verify-resume"
+                        current_agent = None
+                        _log(f"[verify-resume] Running: {effective_verify_cmd}")
+                        ok, verify_output = _run_verify(effective_verify_cmd, cwd, timeout_s)
+                        ledger.record(
+                            {
+                                "step": current_step,
+                                "cmd": effective_verify_cmd,
+                                "passed": ok,
+                                "output": verify_output,
+                            }
+                        )
+                        if ok:
+                            _log("[verify-resume] PASSED; skipping fixer retry")
+                            ledger.data["meta"]["pending_fixer_context"] = None
+                            ledger.data["meta"]["pending_fixer_verify"] = None
+                            ledger.data["meta"]["verify_before_pending_fixer"] = False
+                            skip_verify_once = True
+                            run_resumed_fixer = False
+                        else:
+                            ledger.data["meta"]["pending_fixer_verify"] = {
+                                "cmd": effective_verify_cmd,
+                                "output": verify_output,
+                            }
+                            ledger.data["meta"]["pending_fixer_context"] = (
+                                f"Verification command `{effective_verify_cmd}` failed:\n"
+                                f"```\n{verify_output}\n```"
+                            )
+                            ledger.data["meta"]["verify_before_pending_fixer"] = True
+                    else:
+                        verify_output = initial_pending_fixer_verify["output"]
+                    if run_resumed_fixer:
+                        full_resume_fix_prompt = (
+                            f"{project_block}"
+                            f"Verification command `{effective_verify_cmd}` failed. Fix the root cause.\n"
+                            f"\nTask:\n{task_desc}\n\n{decisions_block}"
+                            f"\nCommand output:\n```\n{verify_output}\n```"
+                        )
+                        compact_resume_fix_prompt = (
+                            f"Verification command `{effective_verify_cmd}` failed. Fix the root cause.\n"
+                            f"\nCommand output:\n```\n{verify_output}\n```"
+                        )
+                else:
+                    ctx_text = initial_pending_fixer_context or ""
+                    full_resume_fix_prompt = (
+                        f"{project_block}"
+                        "Fix every blocking code-review issue below.\n"
+                        f"\nTask:\n{task_desc}\n\n{decisions_block}"
+                        f"\n{ctx_text}\n\n"
+                        "Keep changes minimal and re-verify affected behavior."
+                    )
+                    compact_resume_fix_prompt = (
+                        "Fix every blocking code-review issue below.\n"
+                        f"\n{ctx_text}\n\n"
+                        "Keep changes minimal and re-verify affected behavior."
+                    )
+                if run_resumed_fixer:
+                    current_step = "fix-resume"
+                    current_agent = fixer
+                    _log(f"[fixer:{fixer.label()}] Resuming fixes after usage limit")
+                    ctx_for_fallback = (
+                        f"Verification command `{effective_verify_cmd}` failed.\n```\n{verify_output}\n```"
+                        if initial_pending_fixer_verify is not None
+                        else (initial_pending_fixer_context or "")
+                    )
+                    spill_target_in_full = (
+                        f"```\n{verify_output}\n```"
+                        if initial_pending_fixer_verify is not None
+                        else (initial_pending_fixer_context or "")
+                    )
+                    with contextlib.ExitStack() as agy_ctx_stack:
+                        effective_full_code_prompt, full_spill_dirs, full_kinds = _fit_agy_full_prompt(
+                            fixer=fixer,
+                            full_prompt=full_resume_fix_prompt,
+                            project_block=project_block,
+                            cwd=cwd,
+                            extra_dirs=extra_dirs,
+                            resolved_project_file=resolved_project_file,
+                            project_text=project_text,
+                            stack=agy_ctx_stack,
+                            dry_run=dry_run,
+                            ctx_text=spill_target_in_full,
+                        )
+                        resumed_code_fix_prompt, res_spill_dirs, res_kinds = _select_resumed_fixer_prompt(
+                            fixer=fixer,
+                            session_needs_task_context=needs_task_context,
+                            project_context_changed=initial_project_context_changed,
+                            effective_full_prompt=effective_full_code_prompt,
+                            compact_prompt=compact_resume_fix_prompt,
+                            ctx_text=ctx_for_fallback,
+                            project_block=project_block,
+                            resolved_project_file=resolved_project_file,
+                            extra_dirs=extra_dirs,
+                            project_text=project_text,
+                            stack=agy_ctx_stack,
+                            dry_run=dry_run,
+                        )
+                        all_spill_kinds = full_kinds | res_kinds
+                        if "findings" in all_spill_kinds:
+                            ledger.data["meta"]["fixer_spilled_findings"] = True
+                        if "project" in all_spill_kinds:
+                            ledger.data["meta"]["fixer_spilled_project"] = True
+                        _, fixer_session = _run_fixer_step(
+                            step_name="fix-resume",
+                            fixer=fixer,
+                            role="code",
+                            full_prompt=effective_full_code_prompt,
+                            resumed_prompt=resumed_code_fix_prompt,
+                            cwd=cwd,
+                            extra_dirs=(*extra_dirs, *full_spill_dirs, *res_spill_dirs),
+                            fixer_session=fixer_session,
+                            fresh_fixer=fresh_fixer,
+                            allow_session_fallback=fixer_session != effective_strict_session_id,
+                            ledger=ledger,
+                            decisions=user_decisions,
+                            private_replies=private_replies,
+                            prior_private_session=initial_has_private_replies,
+                            timeout_s=timeout_s,
+                            dry_run=dry_run,
+                            runner=active_runner,
+                            input_fn=input_fn,
+                        )
+                    ledger.data["meta"]["pending_fixer_context"] = None
+                    ledger.data["meta"]["pending_fixer_verify"] = None
+                    ledger.data["meta"]["verify_before_pending_fixer"] = False
+                    ledger.data["meta"]["fixer_project_context_stale"] = False
+                    ledger.data["meta"]["fixer_spilled_findings"] = False
+                    ledger.data["meta"]["fixer_spilled_project"] = False
+                    if fixer_session:
+                        needs_task_context = False
+                        ledger.data["meta"]["fixer_needs_task_context"] = False
         else:
             author_prompt = (
                 f"{project_block}"
@@ -2870,7 +3556,10 @@ def run_code(
 
         for round_num in range(1, max_rounds + 1):
             decisions_block = _format_decisions_block(user_decisions)
-            if verify_cmd and not dry_run:
+            run_verify_this_round = bool(verify_cmd and not dry_run and not skip_verify_once)
+            skip_verify_once = False
+            if run_verify_this_round:
+                assert verify_cmd is not None
                 current_step = f"verify-{round_num}"
                 current_agent = None
                 _log(f"[verify {round_num}/{max_rounds}] Running: {verify_cmd}")
@@ -2929,6 +3618,7 @@ def run_code(
                     )
                     if fixer_session:
                         needs_task_context = False
+                        ledger.data["meta"]["fixer_needs_task_context"] = False
                     continue
 
             current_step = f"review-{round_num}"
@@ -3078,6 +3768,7 @@ def run_code(
             )
             if fixer_session:
                 needs_task_context = False
+                ledger.data["meta"]["fixer_needs_task_context"] = False
     except UsageLimitError as exc:
         suppress_err = initial_has_private_replies and not current_step.startswith(("review-", "verify-"))
         safe_exc = _scrub_exception(exc, private_replies, suppress_free_text=suppress_err)
@@ -3333,10 +4024,32 @@ def run_resume(
         else None
     )
     pending_author_turn: dict[str, Any] | None = None
-    pending_fixer_turn: dict[str, Any] | None = None
-    pending_fixer_session: str | None = None
+    raw_pending_fixer_turn = meta.get("pending_fixer_turn")
+    pending_fixer_turn: dict[str, Any] | None = (
+        dict(raw_pending_fixer_turn)
+        if isinstance(raw_pending_fixer_turn, dict) and raw_pending_fixer_turn.get("status") == "needs_human"
+        else None
+    )
+    pending_fixer_session: str | None = (
+        str(meta["pending_fixer_session"])
+        if pending_fixer_turn is not None
+        and meta.get("pending_fixer_session")
+        and fixer.same_session_target(meta["fixer"])
+        else None
+    )
     pending_fixer_context: str | None = (
         str(meta["pending_fixer_context"]) if meta.get("pending_fixer_context") else None
+    )
+    raw_pending_verify = meta.get("pending_fixer_verify")
+    pending_fixer_verify: dict[str, str] | None = (
+        {"cmd": str(raw_pending_verify["cmd"]), "output": str(raw_pending_verify.get("output", ""))}
+        if isinstance(raw_pending_verify, dict) and isinstance(raw_pending_verify.get("cmd"), str)
+        else None
+    )
+    fixer_session_has_context = (
+        not bool(meta["fixer_needs_task_context"])
+        if "fixer_needs_task_context" in meta and fixer.same_session_target(meta["fixer"])
+        else False
     )
     has_private_replies = bool(meta.get("has_private_replies"))
     for step in steps:
@@ -3361,6 +4074,7 @@ def run_resume(
                 elif step.get("session_reset"):
                     last_fixer_session = None
                     fixer_was_reset = True
+                    fixer_session_has_context = False
             if author.same_session_target(step_agent):
                 if step_sid:
                     last_author_session = step_sid
@@ -3377,13 +4091,26 @@ def run_resume(
             verdict_obj = step["verdict"]
             if not verdict_obj.get("approved"):
                 pending_fixer_context = f"Blocking review findings:\n{_format_feedback(verdict_obj)}"
+                pending_fixer_verify = None
         elif step_name.startswith("verify-") and step.get("passed") is False:
+            verify_step_cmd = str(step.get("cmd", ""))
+            verify_step_out = str(step.get("output", ""))
             pending_fixer_context = (
-                f"Verification command `{step.get('cmd', '')}` failed:\n"
-                f"```\n{step.get('output', '')}\n```"
+                f"Verification command `{verify_step_cmd}` failed:\n"
+                f"```\n{verify_step_out}\n```"
             )
+            pending_fixer_verify = {"cmd": verify_step_cmd, "output": verify_step_out}
+        elif step_name.startswith("verify-") and step.get("passed") is True:
+            pending_fixer_verify = None
+            if step_name == "verify-resume":
+                pending_fixer_turn = None
+                pending_fixer_session = None
+                pending_fixer_context = None
 
         turn_obj = step.get("turn") if isinstance(step.get("turn"), dict) else None
+        if step_name.startswith("author") and fixer.same_session_target(step_agent) and turn_obj:
+            if turn_obj.get("status") == "done":
+                fixer_session_has_context = True
         if not author_completed and step_name.startswith("author") and author.same_session_target(step_agent) and turn_obj:
             if turn_obj.get("status") == "needs_human":
                 pending_author_turn = turn_obj
@@ -3397,6 +4124,27 @@ def run_resume(
                 pending_fixer_turn = None
                 pending_fixer_session = None
                 pending_fixer_context = None
+                pending_fixer_verify = None
+                if fixer.same_session_target(step_agent):
+                    fixer_session_has_context = True
+
+    last_step = next((s for s in reversed(steps) if isinstance(s, dict)), None)
+    last_step_name = str(last_step.get("step", "")) if last_step else ""
+    fixer_stopped_on_usage_limit = (
+        author_completed
+        and last_step is not None
+        and last_step_name.startswith("fix")
+        and (
+            bool(last_step.get("usage_limit"))
+            or (data.get("status") == "usage_limit_exceeded" and bool(last_step.get("error")))
+            or _is_legacy_usage_limit_step_error(last_step.get("error"))
+        )
+    )
+    fixer_hit_usage_limit = (
+        fixer_stopped_on_usage_limit
+        and pending_fixer_turn is None
+        and bool(pending_fixer_context)
+    )
 
     raw_decisions = meta.get("approved_decisions", [])
     approved_decisions = [str(d) for d in raw_decisions if isinstance(d, str) and d.strip()] if isinstance(raw_decisions, list) else []
@@ -3455,6 +4203,14 @@ def run_resume(
 
     project_file = Path(meta["project_file"]) if meta.get("project_file") else None
     project_text = meta.get("project_text")
+    project_context_changed = False
+    if fixer_hit_usage_limit or pending_fixer_turn is not None:
+        current_project_block, _ = _load_project_context(cwd, tuple(extra_dirs), project_text, project_file)
+        saved_project_context = meta.get("project_context")
+        project_context_changed = bool(meta.get("fixer_project_context_stale")) or (
+            isinstance(saved_project_context, str)
+            and saved_project_context != current_project_block.strip()
+        )
     resumed_reviewer_session = None if fresh_reviewer else last_reviewer_session
     resumed_fixer_session = None if fresh_fixer else last_fixer_session
     if "strict_session_id" in meta:
@@ -3473,6 +4229,18 @@ def run_resume(
     else:
         resumed_strict_session_id = None
     resumed_fixer_session_reset = fixer_was_reset and resumed_fixer_session is None
+    resumed_fixer_needs_task_context: bool | None = (
+        (True if (not resumed_fixer_session or fresh_fixer) else not fixer_session_has_context)
+        if fixer_hit_usage_limit
+        else None
+    )
+
+    resumed_fixer_spilled_findings = bool(
+        pending_fixer_turn is not None and meta.get("fixer_spilled_findings")
+    )
+    resumed_fixer_spilled_project = bool(
+        pending_fixer_turn is not None and meta.get("fixer_spilled_project")
+    )
 
     if task == "spec":
         if not meta.get("prompt") or not meta.get("out"):
@@ -3503,7 +4271,14 @@ def run_resume(
             initial_pending_turn=pending_author_turn,
             initial_pending_fixer_turn=pending_fixer_turn,
             initial_pending_fixer_session=pending_fixer_session,
-            initial_pending_fixer_context=pending_fixer_context if pending_fixer_turn else None,
+            initial_pending_fixer_context=(
+                pending_fixer_context if (pending_fixer_turn or fixer_hit_usage_limit) else None
+            ),
+            initial_resume_fixer=fixer_hit_usage_limit,
+            initial_fixer_needs_task_context=resumed_fixer_needs_task_context,
+            initial_project_context_changed=project_context_changed,
+            initial_fixer_spilled_findings=resumed_fixer_spilled_findings,
+            initial_fixer_spilled_project=resumed_fixer_spilled_project,
             initial_decisions=approved_decisions,
             initial_has_private_replies=has_private_replies,
             resumed_ledger=resumed_ledger,
@@ -3548,7 +4323,22 @@ def run_resume(
         initial_pending_turn=pending_author_turn,
         initial_pending_fixer_turn=pending_fixer_turn,
         initial_pending_fixer_session=pending_fixer_session,
-        initial_pending_fixer_context=pending_fixer_context if pending_fixer_turn else None,
+        initial_pending_fixer_context=(
+            pending_fixer_context if (pending_fixer_turn or fixer_hit_usage_limit) else None
+        ),
+        initial_pending_fixer_verify=(
+            pending_fixer_verify if (pending_fixer_turn or fixer_stopped_on_usage_limit) else None
+        ),
+        initial_verify_before_pending_fixer=bool(
+            pending_fixer_turn
+            and pending_fixer_verify is not None
+            and (fixer_stopped_on_usage_limit or meta.get("verify_before_pending_fixer"))
+        ),
+        initial_resume_fixer=fixer_hit_usage_limit,
+        initial_fixer_needs_task_context=resumed_fixer_needs_task_context,
+        initial_project_context_changed=project_context_changed,
+        initial_fixer_spilled_findings=resumed_fixer_spilled_findings,
+        initial_fixer_spilled_project=resumed_fixer_spilled_project,
         initial_repo_baselines=baselines,
         initial_decisions=approved_decisions,
         initial_has_private_replies=has_private_replies,
