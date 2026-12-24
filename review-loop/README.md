@@ -15,9 +15,9 @@ Zero-dependency Python CLI for **spec writing**, **coding**, and **review loops*
 
 Pass `claude`, `codex`, `agy` (or alias `antigravity`) to any role, with optional `:model` suffix and optional `--author-effort` / `--reviewer-effort` / `--fixer-effort` flags:
 
-- `claude`, `claude:opus`, `claude:sonnet` (with `--author-effort high`)
-- `codex`, `codex:o3`, `codex:gpt-6.2-sol` (with `--reviewer-effort high`)
-- `agy`, `antigravity:gemini-4-neon` (with `--reviewer-effort high`)
+- `claude`, `claude:fable`, `claude:opus`, `claude:sonnet`, or a full model name (with `--author-effort high`). Check `claude --help` for aliases; short versioned names like `opus-5-6` fail with `unrecognized_model`.
+- `codex`, `codex:gpt-6.2-sol`, `codex:o3` (with `--reviewer-effort high`). Passed directly to `codex -m`.
+- `agy`, `antigravity:gemini-4-neon-high` (with `--reviewer-effort high`). Run `agy models` for exact IDs (e.g. `gemini-4-neon-{low,medium,high,xhigh}`, `gemini-4-carbon-{low,medium,high}`, `gemini-helium-{low,medium,high,xhigh}`, `gemini-4-hydrogen-{low,medium,high,xhigh}`, `claude-opus-5-5-{low,medium,high}`, `claude-sonnet-5-5-{low,medium,high}`).
 
 ## Custom directories & project context
 
