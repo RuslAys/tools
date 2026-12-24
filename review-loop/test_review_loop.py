@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -4799,6 +4802,646 @@ class ReviewLoopTests(unittest.TestCase):
             self.assertIn("INLINE_PROJ_24", rec_proj_24[0][1])
             self.assertFalse(rec_findings_24[0][0].exists())
             self.assertFalse(rec_proj_24[0][0].exists())
+
+    def test_resume_with_retry_fixer_flag_skips_review_and_reuses_sessions(self) -> None:
+        reject = {
+            "approved": False,
+            "summary": "Missing null guard",
+            "blocking": [
+                {
+                    "location": "a.py:1",
+                    "issue": "Null input crashes parser",
+                    "suggested_fix": "Check None before parsing",
+                }
+            ],
+            "non_blocking": [],
+        }
+        approve = {"approved": True, "summary": "ok", "blocking": [], "non_blocking": []}
+
+        # Case 1: code fixer fails with non-usage-limit error (e.g. locked session)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+
+            def fixer_fail_runner(agent, role, prompt, run_cwd, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-fail-1")
+                raise RuntimeError("claude exited 1 during code step: That session is running in the background")
+
+            with self.assertRaises(RuntimeError):
+                review_loop.run_code(
+                    prompt="Guard null input",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    initial_author_session="fix-fail-1",
+                    strict_session_id="fix-fail-1",
+                    runner=fixer_fail_runner,
+                )
+
+            ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+            seen: list[tuple[str, str, str | None]] = []
+            fixer_prompts: list[str] = []
+
+            def resume_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                seen.append((agent.name, role, resume_id))
+                if role == "code":
+                    fixer_prompts.append(prompt)
+                    (repo / "a.py").write_text("v = 3\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-fail-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-fail-1")
+
+            with mock.patch("review_loop.run_agent", side_effect=resume_runner):
+                rc = review_loop.main(["resume", str(ledger), "--retry-fixer", "--non-interactive"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen, [("claude", "code", "fix-fail-1"), ("codex", "review", "rev-fail-1")])
+            self.assertEqual(len(fixer_prompts), 1)
+            self.assertIn("Null input crashes parser", fixer_prompts[0])
+
+        # Case 2: verify-triggered fixer fails -> --retry-fixer runs verify before retrying fixer
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"flag.txt": "bad\n"})
+            (repo / "flag.txt").write_text("still-bad\n", encoding="utf-8")
+            events_log = Path(tmp) / "events.log"
+            verify_cmd = (
+                f"{shlex.quote(sys.executable)} -c "
+                f"\"import pathlib, sys; "
+                f"pathlib.Path({str(events_log)!r}).open('a', encoding='utf-8').write('verify\\n'); "
+                f"sys.exit(0 if pathlib.Path('flag.txt').read_text().strip() == 'ok' else 1)\""
+            )
+
+            def verify_fail_runner(agent, role, prompt, run_cwd, **kw):
+                raise RuntimeError("claude exited 1 during code step: transient crash")
+
+            with self.assertRaises(RuntimeError):
+                review_loop.run_code(
+                    prompt="Make verify pass",
+                    spec_path=None,
+                    verify_cmd=verify_cmd,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    runner=verify_fail_runner,
+                )
+
+            ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+            events_log.write_text("", encoding="utf-8")
+            seen_verify: list[tuple[str, str, str | None]] = []
+
+            def resume_verify_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                with events_log.open("a", encoding="utf-8") as fh:
+                    fh.write(f"{role}\n")
+                seen_verify.append((agent.name, role, resume_id))
+                if role == "code":
+                    (repo / "flag.txt").write_text("ok\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-v-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-v-1")
+
+            rc2 = review_loop.run_resume(ledger_path=ledger, retry_fixer=True, runner=resume_verify_runner)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(seen_verify, [("claude", "code", None), ("codex", "review", None)])
+            self.assertEqual(events_log.read_text(encoding="utf-8").splitlines(), ["verify", "code", "verify", "review"])
+
+        # Case 2b: verify already passing before --retry-fixer skips the fixer completely
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"flag.txt": "bad\n"})
+            (repo / "flag.txt").write_text("still-bad\n", encoding="utf-8")
+            events_log = Path(tmp) / "events.log"
+            verify_cmd = (
+                f"{shlex.quote(sys.executable)} -c "
+                f"\"import pathlib, sys; "
+                f"pathlib.Path({str(events_log)!r}).open('a', encoding='utf-8').write('verify\\n'); "
+                f"sys.exit(0 if pathlib.Path('flag.txt').read_text().strip() == 'ok' else 1)\""
+            )
+
+            with self.assertRaises(RuntimeError):
+                review_loop.run_code(
+                    prompt="Make verify pass",
+                    spec_path=None,
+                    verify_cmd=verify_cmd,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    runner=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("transient crash")),
+                )
+
+            ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+            (repo / "flag.txt").write_text("ok\n", encoding="utf-8")
+            events_log.write_text("", encoding="utf-8")
+            seen_skip: list[tuple[str, str]] = []
+
+            def resume_skip_runner(agent, role, prompt, run_cwd, **kw):
+                with events_log.open("a", encoding="utf-8") as fh:
+                    fh.write(f"{role}\n")
+                seen_skip.append((agent.name, role))
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-v-2")
+
+            rc3 = review_loop.run_resume(ledger_path=ledger, retry_fixer=True, runner=resume_skip_runner)
+            self.assertEqual(rc3, 0)
+            self.assertEqual(seen_skip, [("codex", "review")])
+            self.assertEqual(events_log.read_text(encoding="utf-8").splitlines(), ["verify", "review"])
+
+        # Case 3: spec fixer fails -> --retry-fixer starts at fixer with review findings and same sessions
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            spec_file = cwd / "spec.md"
+            spec_file.write_text("# v1\n", encoding="utf-8")
+
+            def spec_fail_runner(agent, role, prompt, run_cwd, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="srev-fail-1")
+                raise RuntimeError("claude exited 1 during spec step: session locked")
+
+            with self.assertRaises(RuntimeError):
+                review_loop.run_spec(
+                    prompt="Specify parser",
+                    out_path=spec_file,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=cwd,
+                    skip_author=True,
+                    initial_author_session="sfix-fail-1",
+                    strict_session_id="sfix-fail-1",
+                    runner=spec_fail_runner,
+                )
+
+            ledger = next((cwd / ".review-loop" / "runs").glob("*.json"))
+            seen_spec: list[tuple[str, str, str | None]] = []
+
+            def resume_spec_runner(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                seen_spec.append((agent.name, role, resume_id))
+                if role == "spec":
+                    spec_file.write_text("# v2\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="sfix-fail-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="srev-fail-1")
+
+            rc2 = review_loop.run_resume(ledger_path=ledger, retry_fixer=True, runner=resume_spec_runner)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(seen_spec, [("claude", "spec", "sfix-fail-1"), ("codex", "review", "srev-fail-1")])
+
+        # Case 4: --retry-fixer rejects a ledger with no pending findings
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            runs_dir = repo / ".review-loop" / "runs"
+            runs_dir.mkdir(parents=True)
+            no_findings = runs_dir / "no-findings.json"
+            no_findings.write_text(
+                json.dumps(
+                    {
+                        "task": "code",
+                        "status": "failed",
+                        "meta": {
+                            "cwd": str(repo),
+                            "extra_dirs": [],
+                            "prompt": "Guard null input",
+                            "author": "claude",
+                            "reviewer": "codex",
+                            "fixer": "claude",
+                            "max_rounds": 4,
+                        },
+                        "steps": [{"step": "author", "agent": "claude", "error": "boom"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "--retry-fixer requires"):
+                review_loop.run_resume(ledger_path=no_findings, retry_fixer=True)
+
+            active_ledger = runs_dir / "active-running.json"
+            active_ledger.write_text(
+                json.dumps(
+                    {
+                        "task": "code",
+                        "status": "running",
+                        "meta": {
+                            "cwd": str(repo),
+                            "extra_dirs": [],
+                            "prompt": "Guard null input",
+                            "author": "claude",
+                            "reviewer": "codex",
+                            "fixer": "claude",
+                            "max_rounds": 4,
+                            "resumed_review": True,
+                        },
+                        "steps": [
+                            {"step": "review-1", "agent": "codex", "session_id": "rev-active", "verdict": reject}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "--retry-fixer requires a stopped ledger"):
+                review_loop.run_resume(ledger_path=active_ledger, retry_fixer=True)
+
+        # Case 5: review-triggered fixer fails in a code run with --verify -> verify runs before retried fixer
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"flag.txt": "init\n"})
+            (repo / "flag.txt").write_text("ok\n", encoding="utf-8")
+            events_log = Path(tmp) / "review_verify_events.log"
+            verify_cmd = (
+                f"{shlex.quote(sys.executable)} -c "
+                f"\"import pathlib, sys; "
+                f"pathlib.Path({str(events_log)!r}).open('a', encoding='utf-8').write('verify\\n'); "
+                f"sys.exit(0 if pathlib.Path('flag.txt').read_text().strip() == 'ok' else (print('FLAG_BROKEN'), sys.exit(1))[1])\""
+            )
+
+            def review_fix_fail_runner(agent, role, prompt, run_cwd, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-rf-1")
+                raise RuntimeError("claude exited 1 during code step: locked session")
+
+            with self.assertRaises(RuntimeError):
+                review_loop.run_code(
+                    prompt="Guard null input",
+                    spec_path=None,
+                    verify_cmd=verify_cmd,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    initial_author_session="fix-rf-1",
+                    strict_session_id="fix-rf-1",
+                    runner=review_fix_fail_runner,
+                )
+
+            ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+
+            # Subcase 5a: verify fails before resume -> fixer gets fresh verify failure, not stale review findings
+            (repo / "flag.txt").write_text("broken\n", encoding="utf-8")
+            events_log.write_text("", encoding="utf-8")
+            prompts_5a: list[str] = []
+
+            def resume_verify_broken(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                with events_log.open("a", encoding="utf-8") as fh:
+                    fh.write(f"{role}\n")
+                if role == "code":
+                    prompts_5a.append(prompt)
+                    (repo / "flag.txt").write_text("ok\n", encoding="utf-8")
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-rf-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-rf-1")
+
+            rc_5a = review_loop.run_resume(ledger_path=ledger, retry_fixer=True, runner=resume_verify_broken)
+            self.assertEqual(rc_5a, 0)
+            self.assertEqual(events_log.read_text(encoding="utf-8").splitlines(), ["verify", "code", "verify", "review"])
+            self.assertIn("FLAG_BROKEN", prompts_5a[0])
+            self.assertNotIn("Null input crashes parser", prompts_5a[0])
+
+        # Case 5b: review-triggered fixer fails with --verify; verify passes -> fixer still gets review findings
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"flag.txt": "init\n"})
+            (repo / "flag.txt").write_text("ok\n", encoding="utf-8")
+            events_log = Path(tmp) / "review_verify_ok_events.log"
+            verify_cmd = (
+                f"{shlex.quote(sys.executable)} -c "
+                f"\"import pathlib, sys; "
+                f"pathlib.Path({str(events_log)!r}).open('a', encoding='utf-8').write('verify\\n'); "
+                f"sys.exit(0 if pathlib.Path('flag.txt').read_text().strip() == 'ok' else 1)\""
+            )
+
+            def review_fix_fail_ok_runner(agent, role, prompt, run_cwd, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-rf-2")
+                raise RuntimeError("claude exited 1 during code step: locked session")
+
+            with self.assertRaises(RuntimeError):
+                review_loop.run_code(
+                    prompt="Guard null input",
+                    spec_path=None,
+                    verify_cmd=verify_cmd,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    initial_author_session="fix-rf-2",
+                    strict_session_id="fix-rf-2",
+                    runner=review_fix_fail_ok_runner,
+                )
+
+            ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+            events_log.write_text("", encoding="utf-8")
+            prompts_5b: list[str] = []
+
+            def resume_verify_ok(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                with events_log.open("a", encoding="utf-8") as fh:
+                    fh.write(f"{role}\n")
+                if role == "code":
+                    prompts_5b.append(prompt)
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-rf-2")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-rf-2")
+
+            rc_5b = review_loop.run_resume(ledger_path=ledger, retry_fixer=True, runner=resume_verify_ok)
+            self.assertEqual(rc_5b, 0)
+            self.assertEqual(events_log.read_text(encoding="utf-8").splitlines(), ["verify", "code", "verify", "review"])
+            self.assertIn("Null input crashes parser", prompts_5b[0])
+
+        # Case 6: passing verify-resume before a review-triggered fix does NOT drop pending review findings
+        #         if the retried fixer fails again.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"flag.txt": "init\n"})
+            (repo / "flag.txt").write_text("ok\n", encoding="utf-8")
+            events_log = Path(tmp) / "review_verify_chain.log"
+            verify_cmd = (
+                f"{shlex.quote(sys.executable)} -c "
+                f"\"import pathlib, sys; "
+                f"pathlib.Path({str(events_log)!r}).open('a', encoding='utf-8').write('verify\\n'); "
+                f"sys.exit(0 if pathlib.Path('flag.txt').read_text().strip() == 'ok' else 1)\""
+            )
+
+            def review_fix_fail_chain_1(agent, role, prompt, run_cwd, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-ch-1")
+                raise RuntimeError("claude exited 1 during code step: first failure")
+
+            with self.assertRaises(RuntimeError):
+                review_loop.run_code(
+                    prompt="Guard null input",
+                    spec_path=None,
+                    verify_cmd=verify_cmd,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    initial_author_session="fix-ch-1",
+                    strict_session_id="fix-ch-1",
+                    runner=review_fix_fail_chain_1,
+                )
+
+            ledger_1 = next((repo / ".review-loop" / "runs").glob("*.json"))
+            before_hop2 = set((repo / ".review-loop" / "runs").glob("*.json"))
+            with self.assertRaises(RuntimeError):
+                review_loop.run_resume(
+                    ledger_path=ledger_1,
+                    retry_fixer=True,
+                    runner=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("second fixer failure")),
+                )
+            ledger_2 = next(iter(set((repo / ".review-loop" / "runs").glob("*.json")) - before_hop2))
+            events_log.write_text("", encoding="utf-8")
+            prompts_6: list[str] = []
+
+            def resume_chain_ok(agent, role, prompt, run_cwd, *, resume_id=None, **kw):
+                with events_log.open("a", encoding="utf-8") as fh:
+                    fh.write(f"{role}\n")
+                if role == "code":
+                    prompts_6.append(prompt)
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-ch-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-ch-1")
+
+            rc_6 = review_loop.run_resume(ledger_path=ledger_2, retry_fixer=True, runner=resume_chain_ok)
+            self.assertEqual(rc_6, 0)
+            self.assertEqual(events_log.read_text(encoding="utf-8").splitlines(), ["verify", "code", "verify", "review"])
+            self.assertIn("Null input crashes parser", prompts_6[0])
+
+        # Case 7: overlapping resume runs (plain or --retry-fixer) against the same ledger are rejected
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+
+            def fail_once(agent, role, prompt, run_cwd, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-lk-1")
+                raise adapters.UsageLimitError(agent.label(), role, "5-hour limit")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Guard null input",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    runner=fail_once,
+                )
+
+            ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+            overlap_errors: list[str] = []
+
+            def overlapping_runner(agent, role, prompt, run_cwd, **kw):
+                if role == "code":
+                    for retry_flag in (True, False):
+                        try:
+                            review_loop.run_resume(ledger_path=ledger, retry_fixer=retry_flag)
+                        except ValueError as exc:
+                            overlap_errors.append(str(exc))
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(Path(__file__).resolve().parent / "review_loop.py"),
+                            "resume",
+                            str(ledger),
+                            "--retry-fixer",
+                            "--non-interactive",
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertIn("Another resume run is already active", proc.stderr)
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-lk-1")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-lk-1")
+
+            rc_7 = review_loop.run_resume(ledger_path=ledger, retry_fixer=True, runner=overlapping_runner)
+            self.assertEqual(rc_7, 0)
+            self.assertEqual(len(overlap_errors), 2)
+            for msg in overlap_errors:
+                self.assertIn("Another resume run is already active", msg)
+            self.assertEqual(list((repo / ".review-loop" / "runs").glob(".resume-*.lock")), [])
+
+        # Case 8: plain resume holding the lock blocks resume --retry-fixer, and approved deletion removes empty dirs
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+
+            def limit_once(agent, role, prompt, run_cwd, **kw):
+                if role == "review":
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=reject, session_id="rev-lk-2")
+                raise adapters.UsageLimitError(agent.label(), role, "5-hour limit")
+
+            with self.assertRaises(adapters.UsageLimitError):
+                review_loop.run_code(
+                    prompt="Guard null input",
+                    spec_path=None,
+                    verify_cmd=None,
+                    author=adapters.AgentChoice("claude"),
+                    reviewer=adapters.AgentChoice("codex"),
+                    fixer=adapters.AgentChoice("claude"),
+                    cwd=repo,
+                    skip_author=True,
+                    runner=limit_once,
+                )
+
+            ledger = next((repo / ".review-loop" / "runs").glob("*.json"))
+            blocked_retry: list[str] = []
+
+            def plain_resume_runner(agent, role, prompt, run_cwd, **kw):
+                if role == "code":
+                    try:
+                        review_loop.run_resume(ledger_path=ledger, retry_fixer=True)
+                    except ValueError as exc:
+                        blocked_retry.append(str(exc))
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=DONE, session_id="fix-lk-2")
+                return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-lk-2")
+
+            rc_8 = review_loop.run_resume(
+                ledger_path=ledger,
+                runner=plain_resume_runner,
+                input_fn=lambda _: "y",
+            )
+            self.assertEqual(rc_8, 0)
+            self.assertEqual(len(blocked_retry), 1)
+            self.assertIn("Another resume run is already active", blocked_retry[0])
+            self.assertFalse((repo / ".review-loop" / "runs").exists())
+            self.assertFalse((repo / ".review-loop").exists())
+
+        # Case 9: ENOLCK refuses when a lock file already exists (preserving it),
+        #         and cleans up the lock file when ENOLCK hits a newly created lock.
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "stopped.json"
+            ledger.write_text("{}", encoding="utf-8")
+            resolved = ledger.resolve()
+            digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
+            lock_path = resolved.parent / f".resume-{digest}.lock"
+            enolck_err = OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+
+            # 9a: no prior lock file -> O_EXCL creates it, ENOLCK proceeds, finally unlinks it
+            with mock.patch("review_loop.fcntl.flock", side_effect=enolck_err):
+                with review_loop._resume_lock(resolved):
+                    self.assertTrue(lock_path.exists())
+            self.assertFalse(lock_path.exists())
+
+            # 9b: existing lock file -> ENOLCK rejects overlap and leaves file/inode untouched
+            lock_path.write_bytes(b"active-holder")
+            orig_inode = os.stat(lock_path).st_ino
+            with mock.patch("review_loop.fcntl.flock", side_effect=enolck_err):
+                with self.assertRaisesRegex(ValueError, "Another resume run is already active"):
+                    with review_loop._resume_lock(resolved):
+                        self.fail("Expected overlap rejection when lock file exists under ENOLCK")
+            self.assertTrue(lock_path.exists())
+            self.assertEqual(os.stat(lock_path).st_ino, orig_inode)
+            self.assertEqual(lock_path.read_bytes(), b"active-holder")
+
+            # 9c: ENOLCK holder blocks a second process whose flock succeeds, and keeps the lock file intact
+            lock_path.unlink()
+            with mock.patch("review_loop.fcntl.flock", side_effect=enolck_err):
+                with review_loop._resume_lock(resolved):
+                    self.assertTrue(lock_path.exists())
+                    self.assertEqual(lock_path.read_bytes(), b"holding\n")
+                    holder_inode = os.stat(lock_path).st_ino
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(Path(__file__).resolve().parent / "review_loop.py"),
+                            "resume",
+                            str(ledger),
+                            "--non-interactive",
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertIn("Another resume run is already active", proc.stderr)
+                    self.assertTrue(lock_path.exists())
+                    self.assertEqual(os.stat(lock_path).st_ino, holder_inode)
+            self.assertFalse(lock_path.exists())
+
+            # 9d: working-flock caller publishes a pre-locked b"flock\n" file so a racing subprocess
+            #     cannot steal flock or leave a stale b"holding\n" marker behind.
+            real_link = os.link
+            seen_race: list[int] = []
+
+            def racing_link(src: str, dst: str) -> None:
+                real_link(src, dst)
+                if Path(dst) == lock_path:
+                    self.assertEqual(lock_path.read_bytes(), b"flock\n")
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(Path(__file__).resolve().parent / "review_loop.py"),
+                            "resume",
+                            str(ledger),
+                            "--non-interactive",
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+                    seen_race.append(proc.returncode)
+                    self.assertIn("Another resume run is already active", proc.stderr)
+
+            with mock.patch("review_loop.os.link", side_effect=racing_link):
+                with review_loop._resume_lock(resolved):
+                    self.assertEqual(seen_race, [2])
+                    self.assertEqual(lock_path.read_bytes(), b"flock\n")
+            self.assertFalse(lock_path.exists())
+            with review_loop._resume_lock(resolved):
+                self.assertEqual(lock_path.read_bytes(), b"flock\n")
+            self.assertFalse(lock_path.exists())
+
+        # Case 10: readable checkpoint in a read-only directory still resumes against a writable workspace
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, {"a.py": "v = 1\n"})
+            (repo / "a.py").write_text("v = 2\n", encoding="utf-8")
+            ro_dir = Path(tmp) / "ro_checkpoints"
+            ro_dir.mkdir()
+            ro_ledger = ro_dir / "stopped.json"
+            ro_ledger.write_text(
+                json.dumps(
+                    {
+                        "task": "code",
+                        "status": "failed",
+                        "meta": {
+                            "cwd": str(repo),
+                            "extra_dirs": [],
+                            "prompt": "Guard null input",
+                            "author": "claude",
+                            "reviewer": "codex",
+                            "fixer": "claude",
+                            "max_rounds": 4,
+                            "resumed_review": True,
+                        },
+                        "steps": [
+                            {"step": "review-1", "agent": "codex", "session_id": "rev-ro", "verdict": reject},
+                            {"step": "fix-1", "agent": "claude", "error": "locked"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ro_dir.chmod(0o555)
+            try:
+                seen_ro: list[tuple[str, str]] = []
+
+                def ro_resume_runner(agent, role, prompt, run_cwd, **kw):
+                    seen_ro.append((agent.name, role))
+                    return adapters.RunResult(agent.label(), [], 0, 0.1, "", structured=approve, session_id="rev-ro")
+
+                rc_10 = review_loop.run_resume(ledger_path=ro_ledger, runner=ro_resume_runner)
+                self.assertEqual(rc_10, 0)
+                self.assertEqual(seen_ro, [("codex", "review")])
+            finally:
+                ro_dir.chmod(0o755)
 
     def test_effort_change_preserves_session_continuity_and_at_model_ids(self) -> None:
         # 1. --session accepts author and fixer differing only in effort, rejects different models

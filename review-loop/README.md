@@ -8,7 +8,7 @@ Zero-dependency Python CLI for **spec writing**, **coding**, and **review loops*
 2. **Optional verify gate** (`--verify`, code mode only) runs tests/lint first; failures go straight to the fixer without spending reviewer tokens.
 3. **Reviewer** (`--reviewer`) runs in a **read-only session** with a shared JSON schema ([verdict.schema.json](verdict.schema.json)), reusing the same session across review iterations by default (pass `--fresh-reviewer` to start a new session each round).
 4. **Fixer** (`--fixer`, defaults to `--author`) applies blocking fixes, reusing one session across fix iterations by default (inheriting the author's session when using the same agent/model; pass `--fresh-fixer` to start a new fixer session each round). It can also ask you terminal questions if needed and loops up to `--max-rounds` (default `6`).
-5. **Max-rounds & usage-limit handoffs**: if `--max-rounds` is exceeded, `--verify` fails on the final round, or any agent hits a usage/quota/rate limit, `review-loop` stops with short details and prints an exact `resume <ledger> ...` (or `review ...`) command to continue with a new round limit or another agent (`--author` / `--reviewer` / `--fixer`). When resuming after a usage limit, `review-loop` starts from the actor that hit the limit (author, fixer with its pending review/verify findings, or reviewer—in `code` runs with `--verify`, the verification gate still runs before retrying a verification-triggered fixer or reviewer, skipping the fixer if verification now passes and routing failures to the fixer first).
+5. **Max-rounds & usage-limit handoffs**: if `--max-rounds` is exceeded, `--verify` fails on the final round, or any agent hits a usage/quota/rate limit, `review-loop` stops with short details and prints an exact `resume <ledger> ...` (or `review ...`) command to continue with a new round limit or another agent (`--author` / `--reviewer` / `--fixer`). When resuming after a usage limit, `review-loop` starts from the actor that hit the limit (author, fixer with its pending review/verify findings, or reviewer—in `code` runs with `--verify`, the verification gate still runs before retrying a verification-triggered fixer or reviewer, skipping the fixer if verification now passes and routing failures to the fixer first). For other failed fixer stops where review or verification findings were already recorded (for example, a locked session), pass `--retry-fixer` on `resume` to skip re-running review and send those saved findings directly to the fixer while reusing both saved sessions.
 6. Every step is persisted to `.review-loop/runs/<timestamp>-<id>-<task>.json` in `--dir` while running (and kept if stopped so `resume` works). Once a run is approved, the run file(s) are kept by default and the CLI suggests deleting them: in an interactive terminal it prompts before removing the finished ledger (and any local checkpoint passed directly to `resume`, plus `.review-loop/runs/` when empty); in non-interactive runs (or when `--non-interactive` is passed, e.g. under PTY-backed background runners) it prints the saved path(s) and suggested cleanup command without prompting, and stops cleanly on `needs_human` instead of reading stdin.
 
 ## Agent selection
@@ -79,6 +79,9 @@ python3 review_loop.py code "Implement OAuth PKCE login" \
 
 # One-shot read-only review of current git diff with Antigravity
 python3 review_loop.py review --dir ../billing-api --reviewer agy
+
+# Resume a stopped run directly at the fixer with saved review or verify findings (skips initial review)
+python3 review_loop.py resume ../billing-api/.review-loop/runs/<run>.json --retry-fixer
 
 # Preview exact CLI commands without calling any agent
 python3 review_loop.py spec "Add retry backoff" \

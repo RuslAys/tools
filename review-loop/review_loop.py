@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 from datetime import datetime, timezone
+import errno
 try:
     import fcntl
 except ImportError:  # pragma: no cover
@@ -1001,6 +1002,191 @@ _MUTABLE_LEDGER_FIELDS = frozenset(
 )
 LINEAGE_STORE_NAME = ".lineage"
 _LINEAGE_THREAD_LOCK = threading.Lock()
+_RESUME_THREAD_LOCK = threading.Lock()
+_ACTIVE_RESUME_LEDGERS: set[str] = set()
+
+
+_FLOCK_MARKER = b"flock\n"
+_HOLDING_MARKER = b"holding\n"
+
+
+def _read_lock_marker(fd: int) -> bytes:
+    os.lseek(fd, 0, os.SEEK_SET)
+    return os.read(fd, 16)
+
+
+@contextlib.contextmanager
+def _resume_lock(resolved_ledger: Path):
+    """Prevent overlapping resume runs (plain or --retry-fixer) against the same ledger."""
+    key = str(resolved_ledger)
+    with _RESUME_THREAD_LOCK:
+        if key in _ACTIVE_RESUME_LEDGERS:
+            raise ValueError(f"Another resume run is already active for {resolved_ledger}.")
+        _ACTIVE_RESUME_LEDGERS.add(key)
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    lock_path = resolved_ledger.parent / f".resume-{digest}.lock"
+    fd: int | None = None
+    flock_acquired = False
+    created_lock = False
+    unlinked_lock = False
+    try:
+        if fcntl is not None:
+            while True:
+                created_lock = False
+                flock_acquired = False
+                tmp_path = lock_path.parent / f".resume-tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+                tmp_fd: int | None = None
+                tmp_locked = False
+                tmp_enolck = False
+                try:
+                    try:
+                        tmp_fd = os.open(str(tmp_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                    except OSError as exc:
+                        if exc.errno in (errno.EACCES, errno.EROFS):
+                            break
+                        raise
+                    try:
+                        fcntl.flock(tmp_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        tmp_locked = True
+                        os.write(tmp_fd, _FLOCK_MARKER)
+                    except OSError as exc:
+                        if exc.errno == errno.ENOLCK:
+                            tmp_enolck = True
+                            os.write(tmp_fd, _HOLDING_MARKER)
+                        else:
+                            raise
+                    try:
+                        os.link(str(tmp_path), str(lock_path))
+                        fd = tmp_fd
+                        tmp_fd = None
+                        flock_acquired = tmp_locked
+                        created_lock = True
+                    except FileExistsError:
+                        if tmp_enolck:
+                            raise ValueError(
+                                f"Another resume run is already active for {resolved_ledger}."
+                            ) from None
+                        if tmp_locked:
+                            try:
+                                fcntl.flock(tmp_fd, fcntl.LOCK_UN)
+                            except OSError:
+                                pass
+                            tmp_locked = False
+                        os.close(tmp_fd)
+                        tmp_fd = None
+                finally:
+                    if tmp_fd is not None:
+                        if tmp_locked:
+                            try:
+                                fcntl.flock(tmp_fd, fcntl.LOCK_UN)
+                            except OSError:
+                                pass
+                        try:
+                            os.close(tmp_fd)
+                        except OSError:
+                            pass
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+
+                if not created_lock:
+                    try:
+                        fd = os.open(str(lock_path), os.O_RDWR)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        if exc.errno in (errno.EACCES, errno.EROFS):
+                            break
+                        raise
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        flock_acquired = True
+                    except BlockingIOError:
+                        os.close(fd)
+                        fd = None
+                        raise ValueError(
+                            f"Another resume run is already active for {resolved_ledger}."
+                        ) from None
+                    except OSError as exc:
+                        os.close(fd)
+                        fd = None
+                        if exc.errno == errno.ENOLCK:
+                            raise ValueError(
+                                f"Another resume run is already active for {resolved_ledger}."
+                            ) from None
+                        raise
+
+                try:
+                    st_fd = os.fstat(fd)
+                    st_path = os.stat(str(lock_path))
+                except FileNotFoundError:
+                    if flock_acquired:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                    os.close(fd)
+                    fd = None
+                    flock_acquired = False
+                    created_lock = False
+                    continue
+                if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+                    if flock_acquired:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                    os.close(fd)
+                    fd = None
+                    flock_acquired = False
+                    created_lock = False
+                    continue
+                if not created_lock and _read_lock_marker(fd) != _FLOCK_MARKER:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    os.close(fd)
+                    fd = None
+                    flock_acquired = False
+                    raise ValueError(
+                        f"Another resume run is already active for {resolved_ledger}."
+                    )
+                break
+        yield
+    finally:
+        if fd is not None:
+            if flock_acquired or created_lock:
+                try:
+                    st_fd = os.fstat(fd)
+                    st_path = os.stat(str(lock_path))
+                    if (st_fd.st_dev, st_fd.st_ino) == (st_path.st_dev, st_path.st_ino):
+                        lock_path.unlink()
+                        unlinked_lock = True
+                except OSError:
+                    pass
+            if flock_acquired:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if (
+            unlinked_lock
+            and lock_path.parent.name == "runs"
+            and lock_path.parent.parent.name == ".review-loop"
+        ):
+            for directory in (lock_path.parent, lock_path.parent.parent):
+                try:
+                    directory.rmdir()
+                except OSError:
+                    break
+        with _RESUME_THREAD_LOCK:
+            _ACTIVE_RESUME_LEDGERS.discard(key)
 
 
 @contextlib.contextmanager
@@ -2768,7 +2954,7 @@ def run_spec(
                 if not fresh_fixer and fix_session:
                     fixer_session = fix_session
             elif initial_resume_fixer:
-                _log(f"[fixer:{fixer.label()}] Resuming spec revision after usage limit")
+                _log(f"[fixer:{fixer.label()}] Resuming spec revision with pending findings")
                 decisions_block = _format_decisions_block(user_decisions)
                 ctx_text = initial_pending_fixer_context or ""
                 full_resume_fix_prompt = (
@@ -3427,6 +3613,9 @@ def run_code(
             elif initial_resume_fixer:
                 decisions_block = _format_decisions_block(user_decisions)
                 run_resumed_fixer = True
+                resumed_verify_failed = False
+                effective_verify_cmd: str | None = None
+                verify_output = ""
                 if initial_pending_fixer_verify is not None:
                     effective_verify_cmd = verify_cmd or initial_pending_fixer_verify["cmd"]
                     if not dry_run:
@@ -3450,6 +3639,7 @@ def run_code(
                             skip_verify_once = True
                             run_resumed_fixer = False
                         else:
+                            resumed_verify_failed = True
                             ledger.data["meta"]["pending_fixer_verify"] = {
                                 "cmd": effective_verify_cmd,
                                 "output": verify_output,
@@ -3460,8 +3650,40 @@ def run_code(
                             )
                             ledger.data["meta"]["verify_before_pending_fixer"] = True
                     else:
+                        resumed_verify_failed = True
                         verify_output = initial_pending_fixer_verify["output"]
-                    if run_resumed_fixer:
+                elif verify_cmd:
+                    effective_verify_cmd = verify_cmd
+                    if dry_run:
+                        _log(f"[verify-resume] dry-run cmd: {effective_verify_cmd}")
+                    else:
+                        current_step = "verify-resume"
+                        current_agent = None
+                        _log(f"[verify-resume] Running: {effective_verify_cmd}")
+                        ok, verify_output = _run_verify(effective_verify_cmd, cwd, timeout_s)
+                        ledger.record(
+                            {
+                                "step": current_step,
+                                "cmd": effective_verify_cmd,
+                                "passed": ok,
+                                "output": verify_output,
+                            }
+                        )
+                        if ok:
+                            _log("[verify-resume] PASSED; continuing with saved review findings")
+                        else:
+                            resumed_verify_failed = True
+                            ledger.data["meta"]["pending_fixer_verify"] = {
+                                "cmd": effective_verify_cmd,
+                                "output": verify_output,
+                            }
+                            ledger.data["meta"]["pending_fixer_context"] = (
+                                f"Verification command `{effective_verify_cmd}` failed:\n"
+                                f"```\n{verify_output}\n```"
+                            )
+                            ledger.data["meta"]["verify_before_pending_fixer"] = True
+                if run_resumed_fixer:
+                    if resumed_verify_failed:
                         full_resume_fix_prompt = (
                             f"{project_block}"
                             f"Verification command `{effective_verify_cmd}` failed. Fix the root cause.\n"
@@ -3472,32 +3694,31 @@ def run_code(
                             f"Verification command `{effective_verify_cmd}` failed. Fix the root cause.\n"
                             f"\nCommand output:\n```\n{verify_output}\n```"
                         )
-                else:
-                    ctx_text = initial_pending_fixer_context or ""
-                    full_resume_fix_prompt = (
-                        f"{project_block}"
-                        "Fix every blocking code-review issue below.\n"
-                        f"\nTask:\n{task_desc}\n\n{decisions_block}"
-                        f"\n{ctx_text}\n\n"
-                        "Keep changes minimal and re-verify affected behavior."
-                    )
-                    compact_resume_fix_prompt = (
-                        "Fix every blocking code-review issue below.\n"
-                        f"\n{ctx_text}\n\n"
-                        "Keep changes minimal and re-verify affected behavior."
-                    )
-                if run_resumed_fixer:
+                    else:
+                        ctx_text = initial_pending_fixer_context or ""
+                        full_resume_fix_prompt = (
+                            f"{project_block}"
+                            "Fix every blocking code-review issue below.\n"
+                            f"\nTask:\n{task_desc}\n\n{decisions_block}"
+                            f"\n{ctx_text}\n\n"
+                            "Keep changes minimal and re-verify affected behavior."
+                        )
+                        compact_resume_fix_prompt = (
+                            "Fix every blocking code-review issue below.\n"
+                            f"\n{ctx_text}\n\n"
+                            "Keep changes minimal and re-verify affected behavior."
+                        )
                     current_step = "fix-resume"
                     current_agent = fixer
-                    _log(f"[fixer:{fixer.label()}] Resuming fixes after usage limit")
+                    _log(f"[fixer:{fixer.label()}] Resuming fixes with pending findings")
                     ctx_for_fallback = (
                         f"Verification command `{effective_verify_cmd}` failed.\n```\n{verify_output}\n```"
-                        if initial_pending_fixer_verify is not None
+                        if resumed_verify_failed
                         else (initial_pending_fixer_context or "")
                     )
                     spill_target_in_full = (
                         f"```\n{verify_output}\n```"
-                        if initial_pending_fixer_verify is not None
+                        if resumed_verify_failed
                         else (initial_pending_fixer_context or "")
                     )
                     with contextlib.ExitStack() as agy_ctx_stack:
@@ -3970,6 +4191,7 @@ def run_resume(
     fixer_effort_override: str | None = None,
     fresh_reviewer_override: bool | None = None,
     fresh_fixer_override: bool | None = None,
+    retry_fixer: bool = False,
     timeout_s: int = 600,
     dry_run: bool = False,
     runner: Callable[..., RunResult] | None = None,
@@ -3977,10 +4199,53 @@ def run_resume(
     non_interactive: bool = False,
 ) -> int:
     """Resume a spec or code run from a saved ledger with new round limit or agent overrides."""
-    active_runner = runner or run_agent
     resolved_ledger = ledger_path.expanduser().resolve()
     if not resolved_ledger.is_file():
         raise FileNotFoundError(f"Ledger file not found: {resolved_ledger}")
+    lock_ctx = contextlib.nullcontext() if dry_run else _resume_lock(resolved_ledger)
+    with lock_ctx:
+        return _run_resume_impl(
+            ledger_path=ledger_path,
+            resolved_ledger=resolved_ledger,
+            max_rounds=max_rounds,
+            author_override=author_override,
+            reviewer_override=reviewer_override,
+            fixer_override=fixer_override,
+            author_effort_override=author_effort_override,
+            reviewer_effort_override=reviewer_effort_override,
+            fixer_effort_override=fixer_effort_override,
+            fresh_reviewer_override=fresh_reviewer_override,
+            fresh_fixer_override=fresh_fixer_override,
+            retry_fixer=retry_fixer,
+            timeout_s=timeout_s,
+            dry_run=dry_run,
+            runner=runner,
+            input_fn=input_fn,
+            non_interactive=non_interactive,
+        )
+
+
+def _run_resume_impl(
+    *,
+    ledger_path: Path,
+    resolved_ledger: Path,
+    max_rounds: int | None = None,
+    author_override: str | None = None,
+    reviewer_override: str | None = None,
+    fixer_override: str | None = None,
+    author_effort_override: str | None = None,
+    reviewer_effort_override: str | None = None,
+    fixer_effort_override: str | None = None,
+    fresh_reviewer_override: bool | None = None,
+    fresh_fixer_override: bool | None = None,
+    retry_fixer: bool = False,
+    timeout_s: int = 600,
+    dry_run: bool = False,
+    runner: Callable[..., RunResult] | None = None,
+    input_fn: Callable[[str], str] | None = None,
+    non_interactive: bool = False,
+) -> int:
+    active_runner = runner or run_agent
     try:
         raw_ledger_bytes = resolved_ledger.read_bytes()
         data = json.loads(raw_ledger_bytes.decode("utf-8"))
@@ -4152,8 +4417,9 @@ def run_resume(
             )
             pending_fixer_verify = {"cmd": verify_step_cmd, "output": verify_step_out}
         elif step_name.startswith("verify-") and step.get("passed") is True:
+            had_pending_verify = pending_fixer_verify is not None
             pending_fixer_verify = None
-            if step_name == "verify-resume":
+            if step_name == "verify-resume" and had_pending_verify:
                 pending_fixer_turn = None
                 pending_fixer_session = None
                 pending_fixer_context = None
@@ -4191,8 +4457,28 @@ def run_resume(
             or _is_legacy_usage_limit_step_error(last_step.get("error"))
         )
     )
-    fixer_hit_usage_limit = (
-        fixer_stopped_on_usage_limit
+    stopped_retryable_statuses = ("failed", "usage_limit_exceeded", "max_rounds_exceeded", "verify_failed")
+    if retry_fixer:
+        ledger_status = data.get("status")
+        if ledger_status not in stopped_retryable_statuses:
+            raise ValueError(
+                f"--retry-fixer requires a stopped ledger (status in "
+                f"{', '.join(stopped_retryable_statuses)}), got {ledger_status!r}."
+            )
+        if (
+            not author_completed
+            or pending_fixer_turn is not None
+            or not pending_fixer_context
+        ):
+            raise ValueError(
+                "--retry-fixer requires a stopped ledger with pending review or verification findings "
+                "and no pending needs_human fixer turn."
+            )
+    should_resume_verify_before_fixer = fixer_stopped_on_usage_limit or (
+        retry_fixer and pending_fixer_verify is not None
+    )
+    should_retry_fixer = (
+        (fixer_stopped_on_usage_limit or retry_fixer)
         and pending_fixer_turn is None
         and bool(pending_fixer_context)
     )
@@ -4255,7 +4541,7 @@ def run_resume(
     project_file = Path(meta["project_file"]) if meta.get("project_file") else None
     project_text = meta.get("project_text")
     project_context_changed = False
-    if fixer_hit_usage_limit or pending_fixer_turn is not None:
+    if should_retry_fixer or pending_fixer_turn is not None:
         current_project_block, _ = _load_project_context(cwd, tuple(extra_dirs), project_text, project_file)
         saved_project_context = meta.get("project_context")
         project_context_changed = bool(meta.get("fixer_project_context_stale")) or (
@@ -4282,7 +4568,7 @@ def run_resume(
     resumed_fixer_session_reset = fixer_was_reset and resumed_fixer_session is None
     resumed_fixer_needs_task_context: bool | None = (
         (True if (not resumed_fixer_session or fresh_fixer) else not fixer_session_has_context)
-        if fixer_hit_usage_limit
+        if should_retry_fixer
         else None
     )
 
@@ -4324,9 +4610,9 @@ def run_resume(
             initial_pending_fixer_turn=pending_fixer_turn,
             initial_pending_fixer_session=pending_fixer_session,
             initial_pending_fixer_context=(
-                pending_fixer_context if (pending_fixer_turn or fixer_hit_usage_limit) else None
+                pending_fixer_context if (pending_fixer_turn or should_retry_fixer) else None
             ),
-            initial_resume_fixer=fixer_hit_usage_limit,
+            initial_resume_fixer=should_retry_fixer,
             initial_fixer_needs_task_context=resumed_fixer_needs_task_context,
             initial_project_context_changed=project_context_changed,
             initial_fixer_spilled_findings=resumed_fixer_spilled_findings,
@@ -4377,17 +4663,17 @@ def run_resume(
         initial_pending_fixer_turn=pending_fixer_turn,
         initial_pending_fixer_session=pending_fixer_session,
         initial_pending_fixer_context=(
-            pending_fixer_context if (pending_fixer_turn or fixer_hit_usage_limit) else None
+            pending_fixer_context if (pending_fixer_turn or should_retry_fixer) else None
         ),
         initial_pending_fixer_verify=(
-            pending_fixer_verify if (pending_fixer_turn or fixer_stopped_on_usage_limit) else None
+            pending_fixer_verify if (pending_fixer_turn or should_resume_verify_before_fixer) else None
         ),
         initial_verify_before_pending_fixer=bool(
             pending_fixer_turn
             and pending_fixer_verify is not None
-            and (fixer_stopped_on_usage_limit or meta.get("verify_before_pending_fixer"))
+            and (should_resume_verify_before_fixer or meta.get("verify_before_pending_fixer"))
         ),
-        initial_resume_fixer=fixer_hit_usage_limit,
+        initial_resume_fixer=should_retry_fixer,
         initial_fixer_needs_task_context=resumed_fixer_needs_task_context,
         initial_project_context_changed=project_context_changed,
         initial_fixer_spilled_findings=resumed_fixer_spilled_findings,
@@ -4548,6 +4834,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Use a fresh fixer session per round (or --no-fresh-fixer to reuse; defaults to ledger setting)",
     )
+    p_res.add_argument(
+        "--retry-fixer",
+        action="store_true",
+        help="Skip the initial review on resume and send saved review or verification findings directly to the fixer",
+    )
     p_res.add_argument("--timeout", type=int, default=600, help="Per-step timeout in seconds")
     p_res.add_argument("--dry-run", action="store_true", help="Print plan without executing agent CLIs")
     p_res.add_argument(
@@ -4579,6 +4870,7 @@ def main(argv: list[str] | None = None) -> int:
                 fixer_effort_override=args.fixer_effort,
                 fresh_reviewer_override=args.fresh_reviewer,
                 fresh_fixer_override=args.fresh_fixer,
+                retry_fixer=args.retry_fixer,
                 timeout_s=args.timeout,
                 dry_run=args.dry_run,
                 non_interactive=args.non_interactive,
